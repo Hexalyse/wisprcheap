@@ -1537,6 +1537,11 @@ fn display_value(value: &Value, kind: FieldKind) -> String {
             .filter_map(Value::as_str)
             .collect::<Vec<_>>()
             .join(" + "),
+        Value::Array(a) if kind == FieldKind::List => a
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
         other => other.to_string(),
     }
 }
@@ -1547,10 +1552,17 @@ fn parse_number(value: &str, label: &str) -> Result<Value, String> {
         .ok_or_else(|| format!("{label}: enter a number"))
 }
 fn parse_field(spec: &SettingSpec, value: &str) -> Result<Option<Value>, String> {
-    if value.trim().is_empty() && spec.kind != FieldKind::Keys && spec.kind != FieldKind::LongText {
+    if value.trim().is_empty()
+        && !matches!(
+            spec.kind,
+            FieldKind::Keys | FieldKind::List | FieldKind::LongText
+        )
+    {
         return Ok(None);
     }
-    if value.trim().starts_with("${") && value.trim().ends_with('}') && spec.kind != FieldKind::Keys
+    if value.trim().starts_with("${")
+        && value.trim().ends_with('}')
+        && !matches!(spec.kind, FieldKind::Keys | FieldKind::List)
     {
         return Ok(Some(Value::String(value.into())));
     }
@@ -1576,6 +1588,14 @@ fn parse_field(spec: &SettingSpec, value: &str) -> Result<Option<Value>, String>
         FieldKind::Keys => Value::Array(
             value
                 .split('+')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.into()))
+                .collect(),
+        ),
+        FieldKind::List => Value::Array(
+            value
+                .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| Value::String(s.into()))
@@ -1677,5 +1697,20 @@ mod lifecycle_tests {
         assert!(!app.close_after_save && !app.saving);
         assert!(app.dirty.contains("sounds.enabled"));
         assert_eq!(app.notice, "Save failed");
+    }
+
+    #[test]
+    fn list_field_round_trips_comma_separated_values() {
+        let spec = SETTINGS
+            .iter()
+            .find(|s| s.path == "transcription.elevenlabs.secondaryLanguages")
+            .unwrap();
+        assert_eq!(display_value(&json!(["en", "fr"]), spec.kind), "en, fr");
+        assert_eq!(display_value(&json!([]), spec.kind), "");
+        assert_eq!(
+            parse_field(spec, "en, fr , ").unwrap(),
+            Some(json!(["en", "fr"]))
+        );
+        assert_eq!(parse_field(spec, "   ").unwrap(), Some(json!([])));
     }
 }

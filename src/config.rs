@@ -123,6 +123,37 @@ impl Provider {
     }
 }
 
+/// How ElevenLabs Scribe v3 formats spoken numbers (`numbers_format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NumbersFormat {
+    /// Let Scribe decide (omit `numbers_format`).
+    Auto,
+    /// Write numbers as digits, e.g. `42`.
+    #[default]
+    Digits,
+    /// Write numbers as words, e.g. `forty-two`.
+    Words,
+}
+
+impl NumbersFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Digits => "digits",
+            Self::Words => "words",
+        }
+    }
+
+    pub fn api_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Digits => Some("digits"),
+            Self::Words => Some("words"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ElevenLabsConfig {
@@ -133,6 +164,10 @@ pub struct ElevenLabsConfig {
     pub keyterms: bool,
     /// Let Scribe drop filler words / false starts itself.
     pub no_verbatim: bool,
+    /// How Scribe v3 formats spoken numbers (`digits`, `words`, or `auto`).
+    pub numbers_format: NumbersFormat,
+    /// Additional spoken languages for mixed-language audio (ISO-639-1/3, Scribe v3 only).
+    pub secondary_languages: Vec<String>,
 }
 
 impl Default for ElevenLabsConfig {
@@ -140,9 +175,11 @@ impl Default for ElevenLabsConfig {
         Self {
             api_key: None,
             base_url: "https://api.elevenlabs.io".into(),
-            model: "scribe_v2".into(),
+            model: "scribe_v3".into(),
             keyterms: true,
             no_verbatim: true,
+            numbers_format: NumbersFormat::Digits,
+            secondary_languages: Vec::new(),
         }
     }
 }
@@ -745,6 +782,34 @@ fn validate(config: &mut Config) -> Vec<String> {
         "transcription.timeoutMs",
         "Too small: expected number to be >0",
     );
+    let mut secondary_seen = HashSet::new();
+    let mut normalized_secondary =
+        Vec::with_capacity(config.transcription.elevenlabs.secondary_languages.len());
+    for (i, raw) in config
+        .transcription
+        .elevenlabs
+        .secondary_languages
+        .iter()
+        .enumerate()
+    {
+        let trimmed = raw.trim();
+        let canonical = (!trimmed.eq_ignore_ascii_case("auto"))
+            .then(|| canonical_language(trimmed))
+            .flatten();
+        match canonical {
+            Some(code) => {
+                if secondary_seen.insert(code.clone()) {
+                    normalized_secondary.push(code);
+                }
+            }
+            None => check(
+                false,
+                &format!("transcription.elevenlabs.secondaryLanguages[{i}]"),
+                &format!("Invalid language code: \"{raw}\""),
+            ),
+        }
+    }
+    config.transcription.elevenlabs.secondary_languages = normalized_secondary;
     let p = &config.polish;
     check(
         p.timeout_ms > 0,
@@ -1106,6 +1171,12 @@ mod tests {
     fn defaults_apply() {
         let loaded = load_str(KEYS).unwrap();
         assert_eq!(loaded.config.hotkey.keys, vec!["Ctrl", "Win"]);
+        assert_eq!(loaded.config.transcription.elevenlabs.model, "scribe_v3");
+        assert_eq!(
+            loaded.config.transcription.elevenlabs.numbers_format,
+            NumbersFormat::Digits
+        );
+        assert!(loaded.config.transcription.elevenlabs.secondary_languages.is_empty());
         assert_eq!(loaded.config.polish.model, "gpt-6-luna");
         assert_eq!(
             loaded.config.polish.reasoning_effort.as_deref(),
@@ -1116,6 +1187,52 @@ mod tests {
         assert_eq!(
             loaded.config.recording.device,
             DeviceSetting::Name("default".into())
+        );
+    }
+
+    #[test]
+    fn scribe_v3_options_validate_and_normalize() {
+        let loaded = load_str(
+            "transcription:\n  elevenlabs:\n    apiKey: x\n    numbersFormat: words\n    secondaryLanguages: [FR, en-US, fra]\npolish:\n  apiKey: y\n",
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.config.transcription.elevenlabs.numbers_format,
+            NumbersFormat::Words
+        );
+        assert_eq!(
+            loaded.config.transcription.elevenlabs.secondary_languages,
+            vec!["fr", "en"]
+        );
+
+        let err = load_str(
+            "transcription:\n  elevenlabs:\n    apiKey: x\n    numbersFormat: roman\npolish:\n  apiKey: y\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("transcription.elevenlabs.numbersFormat"),
+            "{err}"
+        );
+
+        let err = load_str(
+            "transcription:\n  elevenlabs:\n    apiKey: x\n    secondaryLanguages: [en, auto]\npolish:\n  apiKey: y\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("transcription.elevenlabs.secondaryLanguages[1]"),
+            "{err}"
+        );
+
+        let err = load_str(
+            "transcription:\n  elevenlabs:\n    apiKey: x\n    secondaryLanguages: [\"not a language\"]\npolish:\n  apiKey: y\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("transcription.elevenlabs.secondaryLanguages[0]"),
+            "{err}"
         );
     }
 

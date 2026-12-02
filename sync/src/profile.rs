@@ -16,6 +16,8 @@ pub const KINDS: [&str; 6] = [KIND_SETTING, KIND_SECRET, KIND_DICT, KIND_PAIR, K
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     Str,
+    /// Array of strings.
+    StrList,
     Int,
     Bool,
     /// String, or `null` (the option is omitted from requests).
@@ -50,6 +52,8 @@ pub const SETTINGS: &[SettingDef] = &[
     s("transcription.elevenlabs.baseUrl", Str),
     s("transcription.elevenlabs.keyterms", Bool),
     s("transcription.elevenlabs.noVerbatim", Bool),
+    s("transcription.elevenlabs.numbersFormat", Str),
+    s("transcription.elevenlabs.secondaryLanguages", StrList),
     s("transcription.openai.model", Str),
     s("transcription.openai.baseUrl", Str),
     s("transcription.openai.prompt", Str),
@@ -92,6 +96,9 @@ pub fn is_inherit(v: &Value) -> bool {
 pub fn value_matches(ty: ValueType, value: &Value) -> bool {
     match ty {
         Str => value.is_string(),
+        StrList => value
+            .as_array()
+            .is_some_and(|a| a.iter().all(Value::is_string)),
         Int => value.is_i64() || value.is_u64(),
         Bool => value.is_boolean(),
         NullableStr => value.is_string() || value.is_null(),
@@ -155,6 +162,9 @@ mod tests {
         assert!(value_matches(InheritNullableNum, &serde_json::json!(0.3)));
         assert!(!value_matches(InheritStr, &Value::Null));
         assert!(!value_matches(Int, &serde_json::json!(1.5)));
+        assert!(value_matches(StrList, &serde_json::json!(["en", "fr"])));
+        assert!(!value_matches(StrList, &serde_json::json!(["en", 2])));
+        assert!(!value_matches(StrList, &serde_json::json!("en")));
         assert!(setting_def("polish.model").is_some());
         assert!(setting_def("hotkey.keys").is_none());
         let ids: std::collections::HashSet<_> = SETTINGS.iter().map(|d| d.id).collect();

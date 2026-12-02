@@ -1,7 +1,7 @@
 # wisprcheap (Rust)
 
 A minimal, pay-per-use take on Wispr Flow / Typeless for **Windows and Linux**:
-hold **Ctrl + Win**, speak, release. The audio is transcribed (ElevenLabs Scribe v2 or OpenAI),
+hold **Ctrl + Win**, speak, release. The audio is transcribed (ElevenLabs Scribe v3 or OpenAI),
 cleaned up by a cheap LLM ("polish" pass), copied to the clipboard and pasted into the focused text field.
 
 This is a native Rust rewrite of the (now archived) [TypeScript/Node version](https://github.com/Hexalyse/wisprcheap-ts),
@@ -218,15 +218,15 @@ here too (`command.baseUrl` / `command.apiKey`).
 
 ## Costs
 
-List prices, September 2026. At about 140 words per minute, **10,000 words is about 70 minutes of audio**.
+List prices, December 2026. At about 140 words per minute, **10,000 words is about 70 minutes of audio**.
 
 | Step                          | Model                          | Per 10,000 words |
 | ----------------------------- | ------------------------------ | ---------------- |
-| Transcription (default)       | Scribe v2 ($0.22/h) + keyterms ($0.05/h) | ~$0.32 |
+| Transcription (default)       | Scribe v3 ($0.20/h) + keyterms ($0.05/h) | ~$0.29 |
 | Transcription (alternatives)  | gpt-4o-transcribe / gpt-transcribe / gpt-4o-mini-transcribe | ~$0.43 / ~$0.32 / ~$0.21 |
 | Polish (default)              | gpt-6-luna ($0.10 / $0.50 per 1M tokens) | ~$0.02 |
 | Polish (alternatives)         | gpt-4.1-mini / gpt-5.4-mini    | ~$0.08 / ~$0.17  |
-| **Total (default)**           |                                | **~$0.34**       |
+| **Total (default)**           |                                | **~$0.31**       |
 
 Command mode is billed per command: about $0.0002 with gpt-6-luna, $0.003-0.005 with gpt-6-sol (low).
 `wisprcheap stats` shows your real numbers based on the history file. The companion's Overview and History pages let you switch between **Current device** and **All devices** for the selected period. All-device history is loaded from sync on demand, including when `sync.history` is `upload`, and merged with local recordings without double-counting.

@@ -72,6 +72,14 @@ async fn ipc_round_trips_large_unicode_documents_and_preserves_explicit_null() {
                 path: "dictionary".into(),
                 value: Some(json!(["Éléphant 🦀"])),
             },
+            Change {
+                path: "transcription.elevenlabs.numbersFormat".into(),
+                value: Some(json!("words")),
+            },
+            Change {
+                path: "transcription.elevenlabs.secondaryLanguages".into(),
+                value: Some(json!(["en", "fr"])),
+            },
         ],
     })
     .await
@@ -84,6 +92,14 @@ async fn ipc_round_trips_large_unicode_documents_and_preserves_explicit_null() {
     assert!(yaml["polish"].get("temperature").unwrap().is_null());
     assert!(yaml["command"].get("temperature").is_none());
     assert_eq!(saved.dictionary, json!(["Éléphant 🦀"]));
+    assert_eq!(
+        yaml["transcription"]["elevenlabs"]["numbersFormat"],
+        json!("words")
+    );
+    assert_eq!(
+        yaml["transcription"]["elevenlabs"]["secondaryLanguages"],
+        json!(["en", "fr"])
+    );
     assert!(matches!(
         send(Request::Save {
             revision: before.revision,

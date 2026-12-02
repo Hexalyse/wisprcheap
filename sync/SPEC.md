@@ -78,7 +78,7 @@ Deleted records have `"deleted": true` and `"payload": null`.
 
 ### 5.2 Settings
 Value types:
-- `str`, `int`, `bool`;
+- `str`, `str[]`, `int`, `bool`;
 - `str?` / `num?`: `null` means "omitted from requests";
 - `inherit`: `{"inherit": true}` means "same as the cleanup (polish) setting".
 
@@ -89,6 +89,8 @@ Value types:
 | `transcription.timeoutMs` | `int` |
 | `transcription.elevenlabs.model` / `.baseUrl` | `str` |
 | `transcription.elevenlabs.keyterms` / `.noVerbatim` | `bool` |
+| `transcription.elevenlabs.numbersFormat` | `str` (`digits` \| `words` \| `auto`) |
+| `transcription.elevenlabs.secondaryLanguages` | `str[]` (ISO language codes) |
 | `transcription.openai.model` / `.baseUrl` / `.prompt` | `str` |
 | `polish.enabled` | `bool` |
 | `polish.baseUrl` / `.model` / `.instructions` | `str` |

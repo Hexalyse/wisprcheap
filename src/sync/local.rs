@@ -59,6 +59,8 @@ fn setting_value(c: &Config, id: &str) -> Option<Value> {
         "transcription.elevenlabs.baseUrl" => json!(t.elevenlabs.base_url),
         "transcription.elevenlabs.keyterms" => json!(t.elevenlabs.keyterms),
         "transcription.elevenlabs.noVerbatim" => json!(t.elevenlabs.no_verbatim),
+        "transcription.elevenlabs.numbersFormat" => json!(t.elevenlabs.numbers_format.as_str()),
+        "transcription.elevenlabs.secondaryLanguages" => json!(t.elevenlabs.secondary_languages),
         "transcription.openai.model" => json!(t.openai.model),
         "transcription.openai.baseUrl" => json!(t.openai.base_url),
         "transcription.openai.prompt" => json!(t.openai.prompt),
@@ -209,6 +211,25 @@ fn setting_problem(id: &str, v: &Value) -> Option<String> {
     }
     if id == "transcription.provider" && !matches!(v.as_str(), Some("elevenlabs" | "openai")) {
         return bad("unknown provider");
+    }
+    if id == "transcription.elevenlabs.numbersFormat"
+        && !matches!(v.as_str(), Some("auto" | "digits" | "words"))
+    {
+        return bad("expected auto, digits, or words");
+    }
+    if id == "transcription.elevenlabs.secondaryLanguages" {
+        let Some(list) = v.as_array() else {
+            return bad("expected a list of language codes");
+        };
+        for item in list {
+            let ok = item.as_str().is_some_and(|s| {
+                let s = s.trim();
+                !s.eq_ignore_ascii_case("auto") && canonical_language(s).is_some()
+            });
+            if !ok {
+                return bad("invalid language code");
+            }
+        }
     }
     if id.ends_with(".timeoutMs") && v.as_u64().is_none_or(|n| n == 0) {
         return bad("must be a positive number");

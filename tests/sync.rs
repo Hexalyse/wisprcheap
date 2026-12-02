@@ -128,6 +128,8 @@ transcription:
   provider: elevenlabs
   elevenlabs:
     apiKey: ${WCTEST_EL}
+    numbersFormat: words
+    secondaryLanguages: [en, fr]
   openai:
     apiKey: ${WCTEST_OA}
 polish:
@@ -195,7 +197,7 @@ async fn scenario() {
     assert!(report.created_keyring);
     let first = report.first_sync.unwrap();
     assert!(first.first);
-    assert_eq!(first.pushed.get("setting"), Some(&28), "{first:?}");
+    assert_eq!(first.pushed.get("setting"), Some(&30), "{first:?}");
     assert_eq!(first.pushed.get("secret"), Some(&5));
     assert_eq!(first.pushed.get("dict"), Some(&2));
     assert_eq!(first.pushed.get("pair"), Some(&1));
@@ -228,6 +230,14 @@ async fn scenario() {
     assert_eq!(lb.config.pricing.overrides.len(), 1);
     assert_eq!(lb.config.pricing.overrides[0].model, "my-llm");
     assert_eq!(lb.config.transcription.elevenlabs.api_key.as_deref(), Some("el-A"));
+    assert_eq!(
+        lb.config.transcription.elevenlabs.numbers_format,
+        wisprcheap::config::NumbersFormat::Words
+    );
+    assert_eq!(
+        lb.config.transcription.elevenlabs.secondary_languages,
+        vec!["en", "fr"]
+    );
     assert_eq!(lb.config.transcription.openai.api_key.as_deref(), Some("sk-A"));
     assert_eq!(lb.config.polish.api_key.as_deref(), Some("sk-A"));
     let b_text = b.text("config.yaml");

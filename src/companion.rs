@@ -25,6 +25,8 @@ pub enum FieldKind {
     Secret,
     Number,
     Keys,
+    /// Comma-separated list of string items (written as a YAML sequence).
+    List,
     Bool,
     LongText,
     /// One of a fixed set of values, picked from a list.
@@ -72,6 +74,21 @@ const PROVIDERS: &[Choice] = &[
     Choice {
         value: "openai",
         label: "OpenAI (or a compatible endpoint)",
+    },
+];
+
+const NUMBERS_FORMATS: &[Choice] = &[
+    Choice {
+        value: "digits",
+        label: "Digits (42)",
+    },
+    Choice {
+        value: "words",
+        label: "Words (forty-two)",
+    },
+    Choice {
+        value: "auto",
+        label: "Auto (model decides)",
     },
 ];
 
@@ -249,7 +266,7 @@ fields![
         "transcription.elevenlabs.model",
         "ElevenLabs model",
         Text,
-        "For example scribe_v2"
+        "For example scribe_v3"
     ),
     (
         "Speech-to-text",
@@ -271,6 +288,20 @@ fields![
         "Let ElevenLabs remove filler words",
         Bool,
         "Use non-verbatim transcription"
+    ),
+    (
+        "Speech-to-text",
+        "transcription.elevenlabs.numbersFormat",
+        "Numbers format",
+        Choice(NUMBERS_FORMATS),
+        "How Scribe v3 writes numbers (digits, words, or auto)"
+    ),
+    (
+        "Speech-to-text",
+        "transcription.elevenlabs.secondaryLanguages",
+        "Secondary languages",
+        List,
+        "Comma-separated ISO codes for mixed-language audio, for example en, fr (Scribe v3 only)"
     ),
     (
         "Speech-to-text",

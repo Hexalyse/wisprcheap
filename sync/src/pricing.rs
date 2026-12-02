@@ -3,6 +3,7 @@
 
 pub fn transcription_per_minute(model: &str) -> Option<f64> {
     Some(match model {
+        "scribe_v3" => 0.20 / 60.0,
         "scribe_v2" | "scribe_v1" => 0.22 / 60.0,
         "gpt-4o-transcribe" => 0.006,
         "gpt-4o-mini-transcribe" => 0.003,
@@ -58,6 +59,12 @@ mod tests {
     fn scribe_surcharge_and_minimum() {
         let close =
             |a: Option<f64>, e: f64| assert!((a.unwrap() - e).abs() < 1e-12, "{a:?} != {e}");
+        close(transcription_cost("scribe_v3", 60.0, 0), 0.20 / 60.0);
+        close(transcription_cost("scribe_v3", 60.0, 5), 0.25 / 60.0);
+        close(
+            transcription_cost("scribe_v3", 5.0, 101),
+            (20.0 / 60.0) * (0.25 / 60.0),
+        );
         close(transcription_cost("scribe_v2", 60.0, 0), 0.22 / 60.0);
         close(transcription_cost("scribe_v2", 60.0, 5), 0.27 / 60.0);
         close(
