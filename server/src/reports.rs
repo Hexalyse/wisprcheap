@@ -1,7 +1,8 @@
 //! Indexed, parameterized reporting queries shared by HTML, CSV and the statistics API.
 use anyhow::{Result, bail};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
-use chrono_tz::Tz;
+use jiff::civil::{Date, Time};
+use jiff::tz::{AmbiguousOffset, TimeZone};
+use jiff::{SignedDuration, Timestamp, ToSpan};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use wisprcheap_sync::protocol::{DeviceMonth, MonthStats};
@@ -20,38 +21,74 @@ pub struct Query {
     pub before_id: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Zone {
-    Named(Tz),
+    Named(TimeZone),
     Offset(i64),
 }
 
 impl Zone {
     pub fn named(name: &str) -> Result<Self> {
-        Ok(Self::Named(name.parse()?))
+        let tz = jiff::tz::db().get(name)?;
+        // The database lookup ignores case; only accept the canonical spelling the picker offers.
+        if tz.iana_name() != Some(name) {
+            bail!("unknown time zone {name:?}");
+        }
+        Ok(Self::Named(tz))
     }
-    pub fn date_ms(self, date: NaiveDate) -> Result<i64> {
-        let local = date.and_hms_opt(0, 0, 0).unwrap();
+    pub fn date_ms(&self, date: Date) -> Result<i64> {
+        let local = date.to_datetime(Time::midnight());
         match self {
             Self::Named(tz) => {
                 // A few zones advance their clocks at midnight. Use the first valid instant.
                 for minute in 0..=180 {
-                    if let Some(t) = tz.from_local_datetime(&(local + Duration::minutes(minute))).earliest() {
-                        return Ok(t.timestamp_millis());
+                    let t = tz.to_ambiguous_timestamp(local.checked_add(SignedDuration::from_mins(minute))?);
+                    if !matches!(t.offset(), AmbiguousOffset::Gap { .. }) {
+                        return Ok(t.earlier()?.as_millisecond());
                     }
                 }
                 bail!("date does not exist in this time zone")
             }
-            Self::Offset(min) => Ok(local.and_utc().timestamp_millis() - min * 60_000),
+            Self::Offset(min) => Ok(TimeZone::UTC.to_timestamp(local)?.as_millisecond() - min * 60_000),
         }
     }
-    pub fn format(self, ms: i64, format: &str) -> String {
-        let Some(t) = DateTime::from_timestamp_millis(ms) else { return String::new() };
-        match self {
-            Self::Named(tz) => t.with_timezone(&tz).format(format).to_string(),
-            Self::Offset(min) => (t + Duration::minutes(min)).format(format).to_string(),
-        }
+    pub fn format(&self, ms: i64, format: &str) -> String {
+        let Ok(t) = Timestamp::from_millisecond(ms) else { return String::new() };
+        let zoned = match self {
+            Self::Named(tz) => t.to_zoned_datetime(tz.clone()),
+            Self::Offset(min) => match t.checked_add(SignedDuration::from_mins(*min)) {
+                Ok(t) => t.to_zoned_datetime(TimeZone::UTC),
+                Err(_) => return String::new(),
+            },
+        };
+        jiff::fmt::strtime::format(format, &zoned).unwrap_or_default()
     }
+    /// First day of the month containing `ms` in this zone.
+    fn month_of(&self, ms: i64) -> Result<Date> {
+        parse_date(&self.format(ms, "%Y-%m-01"))
+    }
+}
+
+/// Every time zone name the account page offers, sorted.
+pub fn time_zone_names() -> Vec<String> {
+    let mut names: Vec<String> = jiff::tz::db()
+        .available()
+        .map(|n| n.as_str().to_string())
+        // System zoneinfo directories may also hold placeholders and helper files that are not real zones.
+        .filter(|n| !matches!(n.as_str(), "Factory" | "localtime" | "posixrules"))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn parse_date(v: &str) -> Result<Date> {
+    Ok(Date::strptime("%Y-%m-%d", v)?)
+}
+
+/// Whole months from the month of `first` to the month of `last`.
+fn months_between(first: Date, last: Date) -> i32 {
+    (i32::from(last.year()) - i32::from(first.year())) * 12 + i32::from(last.month()) - i32::from(first.month())
 }
 
 #[derive(Clone)]
@@ -66,7 +103,7 @@ const PREDICATE: &str = "user_id=?1 AND deleted=0 AND timestamp_ms>=?2 AND times
  AND (?6 IS NULL OR stt_model=?6 OR llm_model=?6) AND (?7 IS NULL OR status=?7)";
 
 impl Filter {
-    pub fn new(mut q: Query, zone: Zone, dashboard: bool) -> Result<Self> {
+    pub fn new(mut q: Query, zone: &Zone, dashboard: bool) -> Result<Self> {
         for value in [&mut q.device, &mut q.provider, &mut q.model, &mut q.status] {
             if value.as_deref() == Some("") {
                 *value = None;
@@ -79,41 +116,34 @@ impl Filter {
             bail!("invalid status");
         }
         if dashboard && q.from.as_deref().is_none_or(str::is_empty) && q.to.as_deref().is_none_or(str::is_empty) {
-            let now = zone.format(Utc::now().timestamp_millis(), "%Y-%m-01");
-            let month = NaiveDate::parse_from_str(&now, "%Y-%m-%d")?;
-            q.from = Some(month.checked_sub_months(chrono::Months::new(11)).unwrap().to_string());
-            q.to = Some(month.checked_add_months(chrono::Months::new(1)).unwrap().pred_opt().unwrap().to_string());
+            let month = zone.month_of(Timestamp::now().as_millisecond())?;
+            q.from = Some(month.checked_sub(11.months())?.to_string());
+            q.to = Some(month.checked_add(1.month())?.yesterday()?.to_string());
         }
         if dashboard {
             if q.to.as_deref().is_none_or(str::is_empty) {
-                let now = zone.format(Utc::now().timestamp_millis(), "%Y-%m-01");
-                let month = NaiveDate::parse_from_str(&now, "%Y-%m-%d")?;
-                q.to = Some(month.checked_add_months(chrono::Months::new(1)).unwrap().pred_opt().unwrap().to_string());
+                let month = zone.month_of(Timestamp::now().as_millisecond())?;
+                q.to = Some(month.checked_add(1.month())?.yesterday()?.to_string());
             }
             if q.from.as_deref().is_none_or(str::is_empty) {
-                let end = NaiveDate::parse_from_str(q.to.as_deref().unwrap(), "%Y-%m-%d")?;
-                let month = end.with_day(1).unwrap();
-                q.from = Some(month.checked_sub_months(chrono::Months::new(11)).unwrap().to_string());
+                let month = parse_date(q.to.as_deref().unwrap())?.first_of_month();
+                q.from = Some(month.checked_sub(11.months())?.to_string());
             }
         }
-        let date = |v: &Option<String>| -> Result<Option<NaiveDate>> {
+        let date = |v: &Option<String>| -> Result<Option<Date>> {
             let Some(v) = v.as_deref().filter(|v| !v.is_empty()) else { return Ok(None) };
             if v.len() != 10 {
                 bail!("dates must use YYYY-MM-DD");
             }
-            Ok(Some(NaiveDate::parse_from_str(v, "%Y-%m-%d")?))
+            Ok(Some(parse_date(v)?))
         };
         let start = date(&q.from)?.map(|d| zone.date_ms(d)).transpose()?.unwrap_or(0);
-        let end = date(&q.to)?.map(|d| zone.date_ms(d.succ_opt().unwrap())).transpose()?.unwrap_or(253_402_300_799_000);
+        let end = date(&q.to)?.map(|d| zone.date_ms(d.tomorrow()?)).transpose()?.unwrap_or(253_402_300_799_000);
         if start >= end {
             bail!("start date must be on or before end date");
         }
-        if dashboard {
-            let first = NaiveDate::parse_from_str(&zone.format(start, "%Y-%m-01"), "%Y-%m-%d")?;
-            let last = NaiveDate::parse_from_str(&zone.format(end - 1, "%Y-%m-01"), "%Y-%m-%d")?;
-            if (last.year() - first.year()) * 12 + last.month() as i32 - first.month() as i32 >= 60 {
-                bail!("choose a range of at most five years");
-            }
+        if dashboard && months_between(zone.month_of(start)?, zone.month_of(end - 1)?) >= 60 {
+            bail!("choose a range of at most five years");
         }
         if q.before_id.as_ref().is_some_and(|v| v.len() > 100) {
             bail!("invalid history cursor");
@@ -230,19 +260,19 @@ pub fn months(
     conn: &Connection,
     user: &str,
     f: &Filter,
-    zone: Zone,
+    zone: &Zone,
     first: &str,
     last: &str,
     include_empty: bool,
 ) -> Result<Vec<MonthStats>> {
-    let mut date = NaiveDate::parse_from_str(&format!("{first}-01"), "%Y-%m-%d")?;
-    let end = NaiveDate::parse_from_str(&format!("{last}-01"), "%Y-%m-%d")?;
-    if date > end || (end.year() - date.year()) * 12 + end.month() as i32 - date.month() as i32 >= 60 {
+    let mut date = parse_date(&format!("{first}-01"))?;
+    let end = parse_date(&format!("{last}-01"))?;
+    if date > end || months_between(date, end) >= 60 {
         bail!("choose a range of at most five years");
     }
     let mut out = Vec::new();
     while date <= end {
-        let next = date.checked_add_months(chrono::Months::new(1)).unwrap();
+        let next = date.checked_add(1.month())?;
         let mut mf = f.clone();
         mf.start = f.start.max(zone.date_ms(date)?);
         mf.end = f.end.min(zone.date_ms(next)?);
@@ -257,7 +287,7 @@ pub fn months(
             conn.query_row(&sql, params![user, mf.start, mf.end, q.device, q.provider, q.model, q.status], |r| {
                 Ok((
                     MonthStats {
-                        month: date.format("%Y-%m").to_string(),
+                        month: date.strftime("%Y-%m").to_string(),
                         entries: r.get::<_, i64>(0)?.max(0) as u64,
                         commands: r.get::<_, i64>(1)?.max(0) as u64,
                         failed: r.get::<_, i64>(2)?.max(0) as u64,
@@ -315,13 +345,54 @@ mod tests {
     fn paris_day_boundaries_follow_daylight_saving_time() {
         let zone = Zone::named("Europe/Paris").unwrap();
         for (day, hours) in [("2026-03-29", 23), ("2026-10-25", 25)] {
-            let date = NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap();
+            let date = parse_date(day).unwrap();
             assert_eq!(
-                (zone.date_ms(date.succ_opt().unwrap()).unwrap() - zone.date_ms(date).unwrap()) / 3_600_000,
+                (zone.date_ms(date.tomorrow().unwrap()).unwrap() - zone.date_ms(date).unwrap()) / 3_600_000,
                 hours
             );
         }
         assert_eq!(csv_cell("=SUM(A1:A2)"), "\"'=SUM(A1:A2)\"");
         assert_eq!(csv_cell("quote\"comma,"), "\"quote\"\"comma,\"");
+    }
+
+    #[test]
+    fn day_starts_stay_on_their_date_when_clocks_skip_midnight() {
+        // Chile and Paraguay have advanced their clocks at midnight; every day must still start on that date.
+        for name in ["America/Santiago", "America/Asuncion", "Europe/Paris"] {
+            let zone = Zone::named(name).unwrap();
+            let mut date = parse_date("2015-01-01").unwrap();
+            while date.year() < 2027 {
+                let start = zone.date_ms(date).unwrap();
+                assert_eq!(zone.format(start, "%Y-%m-%d"), date.to_string(), "{name}");
+                assert_ne!(zone.format(start - 1, "%Y-%m-%d"), date.to_string(), "{name}");
+                date = date.tomorrow().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn zones_use_canonical_names_and_abbreviations() {
+        assert!(Zone::named("europe/paris").is_err());
+        assert!(Zone::named("Not/AZone").is_err());
+        let paris = Zone::named("Europe/Paris").unwrap();
+        assert_eq!(paris.format(1_782_900_000_000, "%Y-%m-%d %H:%M %Z"), "2026-07-01 12:00 CEST");
+        assert_eq!(Zone::Offset(-90).format(1_782_900_000_000, "%Y-%m-%d %H:%M %Z"), "2026-07-01 08:30 UTC");
+        let names = time_zone_names();
+        assert!(names.iter().any(|n| n == "Europe/Paris") && names.iter().any(|n| n == "UTC"));
+        assert!(!names.iter().any(|n| n == "Factory"));
+        assert!(names.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn timestamps_parse_strict_rfc3339_and_normalize_to_utc_milliseconds() {
+        use crate::util::{iso_ms, parse_rfc3339, utc_format};
+        let t = parse_rfc3339("2026-07-01T14:00:00.5+02:00").unwrap();
+        assert_eq!(iso_ms(t), "2026-07-01T12:00:00.500Z");
+        assert_eq!(iso_ms(parse_rfc3339("2026-07-01T12:00:00Z").unwrap()), "2026-07-01T12:00:00.000Z");
+        for bad in ["2026-07-01T12:00Z", "2026-07-01T12:00:00", "2026-07-01T12:00:00Z[UTC]", "2026-07-01", ""] {
+            assert!(parse_rfc3339(bad).is_none(), "{bad}");
+        }
+        // Backup names sort by time, so the fraction must keep a fixed width.
+        assert_eq!(utc_format(t, "%Y%m%d-%H%M%S-%N"), "20260701-120000-500000000");
     }
 }

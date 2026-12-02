@@ -686,7 +686,7 @@ fn latency(avg: Option<f64>, p95: Option<f64>) -> String {
 async fn dashboard(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<reports::Query>) -> WebResult {
     let Some(s) = current_session(&state, &headers).await? else { return Ok(to_login()) };
     let zone = Zone::named(&s.user.timezone)?;
-    let filter = match Filter::new(q, zone, true) {
+    let filter = match Filter::new(q, &zone, true) {
         Ok(f) => f,
         Err(e) => return Ok((StatusCode::BAD_REQUEST, format!("Invalid filters: {e}")).into_response()),
     };
@@ -704,7 +704,7 @@ async fn dashboard(State(state): State<SharedState>, headers: HeaderMap, Query(q
                 return Ok((StatusCode::BAD_REQUEST, "Choose a date range of at most five years.").into_response());
             }
             let summary = reports::summary(&conn, &s.user.id, &filter)?;
-            let months = reports::months(&conn, &s.user.id, &filter, zone, &first, &last, true)?;
+            let months = reports::months(&conn, &s.user.id, &filter, &zone, &first, &last, true)?;
             let devices = reports::by_device(&conn, &s.user.id, &filter)?
                 .iter()
                 .map(|d| {
@@ -792,7 +792,7 @@ struct HistoryPage {
 async fn history(State(state): State<SharedState>, headers: HeaderMap, Query(q): Query<reports::Query>) -> WebResult {
     let Some(s) = current_session(&state, &headers).await? else { return Ok(to_login()) };
     let zone = Zone::named(&s.user.timezone)?;
-    let filter = match Filter::new(q, zone, false) {
+    let filter = match Filter::new(q, &zone, false) {
         Ok(f) => f,
         Err(e) => return Ok((StatusCode::BAD_REQUEST, format!("Invalid filters: {e}")).into_response()),
     };
@@ -808,8 +808,7 @@ async fn history(State(state): State<SharedState>, headers: HeaderMap, Query(q):
             let query = filter.url_query();
             let older = if has_more {
                 rows.last().map(|r| {
-                    let ms =
-                        chrono::DateTime::parse_from_rfc3339(&r.stats.ts).map(|t| t.timestamp_millis()).unwrap_or(0);
+                    let ms = crate::util::parse_rfc3339(&r.stats.ts).map_or(0, |t| t.as_millisecond());
                     format!("/history?{query}&before={ms}&before_id={}", url_encode(&r.entry_id))
                 })
             } else {
@@ -819,7 +818,7 @@ async fn history(State(state): State<SharedState>, headers: HeaderMap, Query(q):
                 .iter()
                 .map(|r| HistRow {
                     time: zone.format(
-                        chrono::DateTime::parse_from_rfc3339(&r.stats.ts).map(|t| t.timestamp_millis()).unwrap_or(0),
+                        crate::util::parse_rfc3339(&r.stats.ts).map_or(0, |t| t.as_millisecond()),
                         "%Y-%m-%d %H:%M:%S %Z",
                     ),
                     device: r.device_id.as_ref().and_then(|d| names.get(d)).cloned().unwrap_or_else(|| "—".into()),
@@ -859,7 +858,7 @@ async fn history_csv(
     q.before = None;
     q.before_id = None;
     let zone = Zone::named(&s.user.timezone)?;
-    let filter = match Filter::new(q, zone, false) {
+    let filter = match Filter::new(q, &zone, false) {
         Ok(f) => f,
         Err(e) => return Ok((StatusCode::BAD_REQUEST, format!("Invalid filters: {e}")).into_response()),
     };
@@ -870,7 +869,7 @@ async fn history_csv(
         let names:BTreeMap<_,_>=db::list_devices(&conn,&s.user.id)?.into_iter().map(|d| (d.id,d.name)).collect();
         let mut csv=String::from("entry_id,timestamp_utc,local_time,timezone,device_id,device,mode,status,provider,stt_model,llm_model,words,audio_seconds,stt_ms,llm_ms,stt_usd,llm_usd,total_usd,incomplete_price\r\n");
         for r in rows {
-            let ms=chrono::DateTime::parse_from_rfc3339(&r.stats.ts)?.timestamp_millis();
+            let ms=crate::util::parse_rfc3339(&r.stats.ts).ok_or_else(|| anyhow::anyhow!("invalid timestamp"))?.as_millisecond();
             let fields=vec![r.entry_id.clone(),r.stats.ts.clone(),zone.format(ms,"%Y-%m-%d %H:%M:%S %Z"),s.user.timezone.clone(),
                 r.device_id.clone().unwrap_or_default(),r.device_id.as_ref().and_then(|d| names.get(d)).cloned().unwrap_or_default(),
                 r.stats.mode.clone(),r.stats.status.clone(),r.stats.stt_provider.clone(),r.stats.stt_model.clone(),r.stats.llm_model.clone().unwrap_or_default(),
@@ -1187,7 +1186,7 @@ async fn account_page(state: &SharedState, s: &Session, notice: Option<&str>, er
                 encryption,
                 audit,
                 timezone: s.user.timezone,
-                timezones: chrono_tz::TZ_VARIANTS.iter().map(|tz| tz.name().to_string()).collect(),
+                timezones: reports::time_zone_names(),
             })
         })
         .await?

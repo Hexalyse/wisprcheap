@@ -4,7 +4,7 @@
 //! is refused and the text stays as it was.
 
 use anyhow::{Result, anyhow, bail};
-use serde_yaml::{Mapping, Value};
+use yaml_serde::{Mapping, Value};
 
 /// How list items that are mappings are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +154,7 @@ enum Scalar {
 }
 
 fn probe_equals(probe: &str, expected: &Value, flow: bool) -> bool {
-    match serde_yaml::from_str::<Value>(probe) {
+    match yaml_serde::from_str::<Value>(probe) {
         Ok(Value::Sequence(seq)) if flow => seq.len() == 1 && &seq[0] == expected,
         Ok(Value::Mapping(m)) if !flow => m.len() == 1 && m.get("k") == Some(expected),
         _ => false,
@@ -171,7 +171,7 @@ fn inline_scalar(value: &Value, flow: bool) -> Result<String> {
     Ok(match value {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(_) => serde_yaml::to_string(value)?.trim().to_string(),
+        Value::Number(_) => yaml_serde::to_string(value)?.trim().to_string(),
         Value::String(s) => {
             let probe = if flow { format!("[{s}]") } else { format!("k: {s}") };
             if !s.contains(['\n', '\r']) && probe_equals(&probe, value, flow) {
@@ -230,7 +230,7 @@ fn parse_doc(text: &str) -> Result<Value> {
     if text.trim().is_empty() {
         return Ok(Value::Mapping(Mapping::new()));
     }
-    let v: Value = serde_yaml::from_str(text)?;
+    let v: Value = yaml_serde::from_str(text)?;
     Ok(if v.is_null() { Value::Mapping(Mapping::new()) } else { v })
 }
 

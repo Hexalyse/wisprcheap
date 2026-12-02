@@ -291,7 +291,7 @@ async fn history_is_immutable_and_counted() {
     let alice = t.user("alice", false);
     let phone = t.pair(&alice, "Pixel").await;
     let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
-    let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let ts = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     let entry = |deleted: bool| {
         json!({"changes": [{"kind": "history", "id": id, "hlc": hlc(now_ms(), "dev_a"), "deleted": deleted,
                              "payload": if deleted { Value::Null } else { json!("e1.entry") }, "stats": stats(&ts, 42)}]})

@@ -194,8 +194,8 @@ fn edit_config(loaded: &LoadedConfig, edit: impl FnOnce(&mut YamlText) -> Result
     Ok(file)
 }
 
-fn str_value(s: &str) -> serde_yaml::Value {
-    serde_yaml::Value::String(s.to_string())
+fn str_value(s: &str) -> yaml_serde::Value {
+    yaml_serde::Value::String(s.to_string())
 }
 
 /// Pairs this device, sets up the encryption, writes `sync.*` and runs the first sync.
@@ -598,8 +598,7 @@ async fn status(ctx: &SyncContext) -> Result<i32> {
     let last = st
         .last_sync
         .as_deref()
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .and_then(|t| crate::history::local_time(t, "%Y-%m-%d %H:%M"))
         .unwrap_or_else(|| "never".into());
     println!("Last sync:  {last}");
     if !st.outbox.is_empty() {

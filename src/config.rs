@@ -587,22 +587,22 @@ fn interpolate_with(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String 
     out
 }
 
-fn interpolate_value(value: &mut serde_yaml::Value, lookup: &dyn Fn(&str) -> Option<String>) {
+fn interpolate_value(value: &mut yaml_serde::Value, lookup: &dyn Fn(&str) -> Option<String>) {
     match value {
-        serde_yaml::Value::String(s) => *s = interpolate_with(s, lookup),
-        serde_yaml::Value::Sequence(seq) => {
+        yaml_serde::Value::String(s) => *s = interpolate_with(s, lookup),
+        yaml_serde::Value::Sequence(seq) => {
             seq.iter_mut().for_each(|v| interpolate_value(v, lookup))
         }
-        serde_yaml::Value::Mapping(map) => map
+        yaml_serde::Value::Mapping(map) => map
             .iter_mut()
             .for_each(|(_, v)| interpolate_value(v, lookup)),
-        serde_yaml::Value::Tagged(t) => interpolate_value(&mut t.value, lookup),
+        yaml_serde::Value::Tagged(t) => interpolate_value(&mut t.value, lookup),
         _ => {}
     }
 }
 
 /// A section written as `command:` with everything commented out is null: treat it as empty.
-fn drop_null_sections(value: &mut serde_yaml::Value) {
+fn drop_null_sections(value: &mut yaml_serde::Value) {
     const SECTIONS: &[&str] = &[
         "hotkey",
         "recording",
@@ -890,20 +890,20 @@ fn load_config_inner(args: &ConfigArgs, text: Option<&str>) -> Result<(LoadedCon
         .as_ref()
         .map(|p| format!(" ({})", p.display()))
         .unwrap_or_default();
-    let mut raw: serde_yaml::Value = if let Some(text) = text {
-        serde_yaml::from_str(text).map_err(|e| anyhow!("Invalid config{where_}:\n{e}"))?
+    let mut raw: yaml_serde::Value = if let Some(text) = text {
+        yaml_serde::from_str(text).map_err(|e| anyhow!("Invalid config{where_}:\n{e}"))?
     } else {
         match &config_path {
             Some(p) => {
                 let text = std::fs::read_to_string(p)
                     .map_err(|e| anyhow!("Could not read {}: {e}", p.display()))?;
-                serde_yaml::from_str(&text).map_err(|e| anyhow!("Invalid config{where_}:\n{e}"))?
+                yaml_serde::from_str(&text).map_err(|e| anyhow!("Invalid config{where_}:\n{e}"))?
             }
-            None => serde_yaml::Value::Null,
+            None => yaml_serde::Value::Null,
         }
     };
     if raw.is_null() {
-        raw = serde_yaml::Value::Mapping(Default::default());
+        raw = yaml_serde::Value::Mapping(Default::default());
     }
     interpolate_value(&mut raw, &lookup);
     drop_null_sections(&mut raw);

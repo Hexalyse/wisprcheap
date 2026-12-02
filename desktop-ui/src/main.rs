@@ -1043,13 +1043,8 @@ impl App {
                 } else {
                     "Dictation"
                 };
-                let timestamp = chrono::DateTime::parse_from_rfc3339(&entry.ts)
-                    .map(|t| {
-                        t.with_timezone(&chrono::Local)
-                            .format("%b %d · %H:%M")
-                            .to_string()
-                    })
-                    .unwrap_or_else(|_| entry.ts.clone());
+                let timestamp = wisprcheap::history::local_time(&entry.ts, "%b %d · %H:%M")
+                    .unwrap_or_else(|| entry.ts.clone());
                 entries = entries.push(
                     button(
                         column![

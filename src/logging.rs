@@ -39,7 +39,7 @@ pub fn setup(file: &Path) {
     emit(
         &format!(
             "\n{SESSION_MARKER} {} (pid {}) ===",
-            chrono::Local::now().format("%-m/%-d/%Y, %-I:%M:%S %p"),
+            jiff::ZonedDateTime::now().strftime("%-m/%-d/%Y, %-I:%M:%S %p"),
             std::process::id()
         ),
         false,
@@ -67,7 +67,7 @@ pub fn emit(text: &str, to_stderr: bool) {
 
 /// Local time like `2:33:40 PM`.
 pub fn time() -> String {
-    chrono::Local::now().format("%-I:%M:%S %p").to_string()
+    jiff::ZonedDateTime::now().strftime("%-I:%M:%S %p").to_string()
 }
 
 /// Lines logged by the most recent session (for startup error reports).

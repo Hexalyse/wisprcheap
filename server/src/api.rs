@@ -300,13 +300,12 @@ async fn push(
                 _ => {}
             }
             let mut stats: Option<HistoryStats> = if c.deleted { None } else { c.stats.clone() };
-            if !c.deleted && stats.as_ref().is_none_or(|s| s.validate().is_err() || chrono::DateTime::parse_from_rfc3339(&s.ts).is_err()) {
+            if !c.deleted && stats.as_ref().is_none_or(|s| s.validate().is_err() || crate::util::parse_rfc3339(&s.ts).is_none()) {
                 results.push(rejected(c, "invalid_stats"));
                 continue;
             }
             if let Some(s) = &mut stats {
-                s.ts = chrono::DateTime::parse_from_rfc3339(&s.ts).unwrap().with_timezone(&chrono::Utc)
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                s.ts = crate::util::iso_ms(crate::util::parse_rfc3339(&s.ts).unwrap());
             }
             seq += 1;
             tx.execute(
@@ -371,21 +370,23 @@ pub fn user_stats(
     let end = stats::month_start_iso(&end_month, offset).ok_or_else(|| ApiError::bad_request("to: YYYY-MM"))?;
     let filter = crate::reports::Filter {
         query: Default::default(),
-        start: chrono::DateTime::parse_from_rfc3339(&start).map_err(ApiError::internal)?.timestamp_millis(),
-        end: chrono::DateTime::parse_from_rfc3339(&end).map_err(ApiError::internal)?.timestamp_millis(),
+        start: crate::util::parse_rfc3339(&start).ok_or_else(|| ApiError::bad_request("from: YYYY-MM"))?.as_millisecond(),
+        end: crate::util::parse_rfc3339(&end).ok_or_else(|| ApiError::bad_request("to: YYYY-MM"))?.as_millisecond(),
     };
     let devices = db::list_devices(conn, user_id)?.iter().map(device_info).collect();
-    let months = crate::reports::months(conn, user_id, &filter, crate::reports::Zone::Offset(offset), from, to, false)
+    let months = crate::reports::months(conn, user_id, &filter, &crate::reports::Zone::Offset(offset), from, to, false)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(StatsResponse { months, devices })
 }
 
 /// Default range: the last 12 months including the current one.
 pub fn default_range(offset: i64) -> (String, String) {
-    let now = chrono::Utc::now() + chrono::Duration::minutes(offset);
-    let to = now.format("%Y-%m").to_string();
-    let from = now.checked_sub_months(chrono::Months::new(11)).unwrap().format("%Y-%m").to_string();
-    (from, to)
+    use jiff::ToSpan;
+    let now = jiff::Timestamp::now();
+    let now = now.checked_add(jiff::SignedDuration::from_mins(offset)).unwrap_or(now);
+    let month = now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date().first_of_month();
+    let from = month.checked_sub(11.months()).unwrap_or(month);
+    (from.strftime("%Y-%m").to_string(), month.strftime("%Y-%m").to_string())
 }
 
 async fn sync_complete(

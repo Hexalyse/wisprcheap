@@ -5,7 +5,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::{DateTime, Datelike, Local, Utc};
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::encode_wav;
@@ -111,19 +112,37 @@ pub fn count_words(text: &str) -> usize {
 }
 
 /// "2026-09" in local time.
-pub fn month_key(date: DateTime<Local>) -> String {
+pub fn month_key(date: &ZonedDateTime) -> String {
     format!("{}-{:02}", date.year(), date.month())
 }
 
 /// ISO timestamp like JavaScript's `toISOString()`.
-pub fn iso_timestamp(date: DateTime<Utc>) -> String {
-    date.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+pub fn iso_timestamp(date: Timestamp) -> String {
+    date.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+/// Parses an RFC 3339 timestamp (`2026-09-01T12:00:00.000Z`, `2026-09-01T14:00:00+02:00`).
+pub fn parse_timestamp(ts: &str) -> Option<Timestamp> {
+    ts.parse().ok()
+}
+
+/// The current time in the system time zone.
+pub fn now_local() -> ZonedDateTime {
+    ZonedDateTime::now()
+}
+
+/// An instant in the system time zone.
+pub fn to_local(t: Timestamp) -> ZonedDateTime {
+    t.to_zoned_datetime(TimeZone::system())
+}
+
+/// An RFC 3339 timestamp formatted in local time with `strftime` directives.
+pub fn local_time(ts: &str, format: &str) -> Option<String> {
+    jiff::fmt::strtime::format(format, &to_local(parse_timestamp(ts)?)).ok()
 }
 
 pub fn entry_month(entry: &HistoryEntry) -> Option<String> {
-    DateTime::parse_from_rfc3339(&entry.ts)
-        .ok()
-        .map(|d| month_key(d.with_timezone(&Local)))
+    parse_timestamp(&entry.ts).map(|t| month_key(&to_local(t)))
 }
 
 /// Totals for one month. Failed transcriptions have no cost and are skipped by construction.
@@ -157,7 +176,7 @@ impl History {
     pub fn new(opts: &HistoryConfig, base_dir: &Path) -> Self {
         let file = crate::paths::resolve(base_dir, &opts.path);
         let audio_dir = crate::paths::resolve(base_dir, &opts.failed_audio_dir);
-        let month = totals_for(&read_history(&file), &month_key(Local::now()));
+        let month = totals_for(&read_history(&file), &month_key(&now_local()));
         Self {
             file,
             audio_dir,
@@ -174,7 +193,7 @@ impl History {
     /// Running totals for the current month (from the file at startup, then updated on each append).
     pub fn current_month(&self) -> MonthTotals {
         let mut month = self.month.lock().unwrap();
-        let key = month_key(Local::now());
+        let key = month_key(&now_local());
         if month.month != key {
             *month = MonthTotals {
                 month: key,
@@ -210,7 +229,7 @@ impl History {
     }
 
     /// Save audio whose transcription failed, so it can be re-transcribed by hand.
-    pub fn save_failed_audio(&self, pcm: &[i16], ts: DateTime<Utc>) -> Option<String> {
+    pub fn save_failed_audio(&self, pcm: &[i16], ts: Timestamp) -> Option<String> {
         if !self.save_failed_audio {
             return None;
         }
@@ -244,16 +263,15 @@ pub fn read_history(file: &Path) -> Vec<HistoryEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     fn entry(
-        ts: DateTime<Local>,
+        ts: ZonedDateTime,
         total: Option<f64>,
         words: usize,
         error: Option<&str>,
     ) -> HistoryEntry {
         HistoryEntry {
-            ts: iso_timestamp(ts.with_timezone(&Utc)),
+            ts: iso_timestamp(ts.timestamp()),
             cost_usd: Costs {
                 transcription: total,
                 polish: None,
@@ -267,8 +285,10 @@ mod tests {
 
     #[test]
     fn month_totals_use_local_time() {
-        let at = |m, d, h, min| Local.with_ymd_and_hms(2026, m, d, h, min, 0).unwrap();
-        let month = month_key(at(9, 15, 0, 0));
+        let at = |m, d, h, min| {
+            jiff::civil::date(2026, m, d).at(h, min, 0, 0).to_zoned_datetime(TimeZone::system()).unwrap()
+        };
+        let month = month_key(&at(9, 15, 0, 0));
         let totals = totals_for(
             &[
                 entry(at(9, 1, 0, 30), Some(0.01), 10, None),

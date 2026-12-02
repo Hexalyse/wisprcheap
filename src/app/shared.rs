@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
-use chrono::{DateTime, Local};
+use jiff::ZonedDateTime;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::command::Commander;
@@ -96,7 +96,7 @@ impl Pipeline {
 #[derive(Clone)]
 pub struct LastFailed {
     pub pcm: Arc<Vec<i16>>,
-    pub ts: DateTime<Local>,
+    pub ts: ZonedDateTime,
 }
 
 pub struct Status {

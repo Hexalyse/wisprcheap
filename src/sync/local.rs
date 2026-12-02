@@ -197,8 +197,8 @@ pub struct ApplyReport {
     pub files_changed: bool,
 }
 
-fn to_yaml(v: &Value) -> Result<serde_yaml::Value> {
-    Ok(serde_yaml::to_value(v)?)
+fn to_yaml(v: &Value) -> Result<yaml_serde::Value> {
+    Ok(yaml_serde::to_value(v)?)
 }
 
 /// Values the desktop config would refuse (a reload would fail).
@@ -227,14 +227,14 @@ fn setting_problem(id: &str, v: &Value) -> Option<String> {
     None
 }
 
-fn raw_dict_key(item: &serde_yaml::Value) -> Option<String> {
+fn raw_dict_key(item: &yaml_serde::Value) -> Option<String> {
     let term = item
         .as_str()
-        .or_else(|| item.get("term").and_then(serde_yaml::Value::as_str))?;
+        .or_else(|| item.get("term").and_then(yaml_serde::Value::as_str))?;
     Some(dict_key(term))
 }
 
-fn raw_dict_value(item: &serde_yaml::Value) -> Option<DictValue> {
+fn raw_dict_value(item: &yaml_serde::Value) -> Option<DictValue> {
     if let Some(t) = item.as_str() {
         return Some(DictValue {
             term: t.trim().into(),
@@ -244,7 +244,7 @@ fn raw_dict_value(item: &serde_yaml::Value) -> Option<DictValue> {
     let term = item.get("term")?.as_str()?.trim().to_string();
     let sounds_like = item
         .get("soundsLike")
-        .and_then(serde_yaml::Value::as_sequence)
+        .and_then(yaml_serde::Value::as_sequence)
         .map(|s| {
             s.iter()
                 .filter_map(|x| x.as_str().map(|x| x.trim().to_string()))
@@ -254,23 +254,23 @@ fn raw_dict_value(item: &serde_yaml::Value) -> Option<DictValue> {
     Some(DictValue { term, sounds_like })
 }
 
-fn dict_item(v: &DictValue) -> serde_yaml::Value {
+fn dict_item(v: &DictValue) -> yaml_serde::Value {
     if v.sounds_like.is_empty() {
-        return serde_yaml::Value::String(v.term.clone());
+        return yaml_serde::Value::String(v.term.clone());
     }
-    let mut m = serde_yaml::Mapping::new();
+    let mut m = yaml_serde::Mapping::new();
     m.insert("term".into(), v.term.clone().into());
     m.insert(
         "soundsLike".into(),
-        serde_yaml::Value::Sequence(v.sounds_like.iter().map(|s| s.clone().into()).collect()),
+        yaml_serde::Value::Sequence(v.sounds_like.iter().map(|s| s.clone().into()).collect()),
     );
-    serde_yaml::Value::Mapping(m)
+    yaml_serde::Value::Mapping(m)
 }
 
 /// Canonical (from, to) of a `translation.pairs` item.
-fn raw_pair(item: &serde_yaml::Value) -> Option<(Option<String>, String)> {
+fn raw_pair(item: &yaml_serde::Value) -> Option<(Option<String>, String)> {
     let to = canonical_language(item.get("to")?.as_str()?)?;
-    let from = match item.get("from").and_then(serde_yaml::Value::as_str) {
+    let from = match item.get("from").and_then(yaml_serde::Value::as_str) {
         Some(f) if !f.trim().is_empty() && !f.eq_ignore_ascii_case("auto") => {
             Some(canonical_language(f)?)
         }
@@ -279,23 +279,23 @@ fn raw_pair(item: &serde_yaml::Value) -> Option<(Option<String>, String)> {
     Some((from, to))
 }
 
-fn pair_item(v: &PairValue) -> serde_yaml::Value {
-    let mut m = serde_yaml::Mapping::new();
+fn pair_item(v: &PairValue) -> yaml_serde::Value {
+    let mut m = yaml_serde::Mapping::new();
     if let Some(f) = &v.from {
         m.insert("from".into(), f.clone().into());
     }
     m.insert("to".into(), v.to.clone().into());
-    serde_yaml::Value::Mapping(m)
+    yaml_serde::Value::Mapping(m)
 }
 
-fn raw_price(item: &serde_yaml::Value) -> Option<PriceValue> {
-    let mut v: PriceValue = serde_yaml::from_value(item.clone()).ok()?;
+fn raw_price(item: &yaml_serde::Value) -> Option<PriceValue> {
+    let mut v: PriceValue = yaml_serde::from_value(item.clone()).ok()?;
     v.model = price_key(&v.model);
     Some(v)
 }
 
-fn price_item(v: &PriceValue) -> Result<serde_yaml::Value> {
-    Ok(serde_yaml::to_value(v)?)
+fn price_item(v: &PriceValue) -> Result<yaml_serde::Value> {
+    Ok(yaml_serde::to_value(v)?)
 }
 
 struct SecretSpec {
@@ -366,8 +366,8 @@ fn single_reference(s: &str) -> Option<String> {
     valid.then(|| name.to_string())
 }
 
-fn source(doc: &serde_yaml::Value, s: &SecretSpec) -> Source {
-    match yaml_edit::get(doc, s.path).and_then(serde_yaml::Value::as_str) {
+fn source(doc: &yaml_serde::Value, s: &SecretSpec) -> Source {
+    match yaml_edit::get(doc, s.path).and_then(yaml_serde::Value::as_str) {
         Some(v) if !v.trim().is_empty() => match single_reference(v) {
             Some(var) => Source::Env(var),
             None => Source::Literal,
@@ -380,7 +380,7 @@ fn source(doc: &serde_yaml::Value, s: &SecretSpec) -> Source {
 }
 
 /// The variable a secret is read from, following command/translation → cleanup.
-fn variable_of(doc: &serde_yaml::Value, name: &str) -> Option<String> {
+fn variable_of(doc: &yaml_serde::Value, name: &str) -> Option<String> {
     match source(doc, spec(name)) {
         Source::Env(v) => Some(v),
         Source::Inherit => variable_of(doc, "polish"),
@@ -487,7 +487,7 @@ pub fn apply(
     }
     if y.as_str() != original {
         if backup {
-            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            let stamp = crate::history::now_local().strftime("%Y%m%d-%H%M%S");
             let name = config_file
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -552,7 +552,7 @@ fn apply_dict(y: &mut YamlText, dk: &DataKey, inc: &Incoming) -> Result<bool> {
             }
             let doc = y.doc()?;
             let existing = yaml_edit::get(&doc, &path)
-                .and_then(serde_yaml::Value::as_sequence)
+                .and_then(yaml_serde::Value::as_sequence)
                 .and_then(|s| s.iter().find(|i| raw_dict_key(i).as_deref() == Some(&key)))
                 .and_then(raw_dict_value);
             if existing.as_ref() == Some(&v) {
@@ -593,7 +593,7 @@ fn apply_pair(y: &mut YamlText, dk: &DataKey, inc: &Incoming) -> Result<bool> {
             }
             let doc = y.doc()?;
             let exists = yaml_edit::get(&doc, &path)
-                .and_then(serde_yaml::Value::as_sequence)
+                .and_then(yaml_serde::Value::as_sequence)
                 .is_some_and(|s| s.iter().any(|i| raw_pair(i).as_ref() == Some(&canon)));
             if exists {
                 return Ok(false);
@@ -659,11 +659,11 @@ fn apply_secret(
             "polish" => {
                 // Same key as the OpenAI transcription.
                 let openai = yaml_edit::get(&doc, spec("openai").path)
-                    .and_then(serde_yaml::Value::as_str)
+                    .and_then(yaml_serde::Value::as_str)
                     .filter(|v| !v.trim().is_empty())
                     .map(String::from);
                 return match openai {
-                    Some(raw) => y.set(path, &serde_yaml::Value::String(raw)),
+                    Some(raw) => y.set(path, &yaml_serde::Value::String(raw)),
                     None => y.remove(path),
                 };
             }
@@ -673,7 +673,7 @@ fn apply_secret(
     }
     let src = source(&doc, s);
     if src == Source::Literal {
-        return y.set(path, &serde_yaml::Value::String(value.into()));
+        return y.set(path, &yaml_serde::Value::String(value.into()));
     }
     // Is the variable ours alone? (Another key reading it wants a different value, or the real
     // environment overrides the .env files.)
@@ -696,7 +696,7 @@ fn apply_secret(
                 return Err(anyhow!("{var} is set in the environment; can't store the new key"));
             }
             env_writes.push((var.clone(), value.to_string()));
-            y.set(path, &serde_yaml::Value::String(format!("${{{var}}}")))?;
+            y.set(path, &yaml_serde::Value::String(format!("${{{var}}}")))?;
         }
     }
     Ok(())
@@ -739,7 +739,7 @@ mod tests {
     fn references() {
         assert_eq!(single_reference("${OPENAI_API_KEY}").as_deref(), Some("OPENAI_API_KEY"));
         assert_eq!(single_reference("Bearer ${X}"), None);
-        let doc: serde_yaml::Value = serde_yaml::from_str(
+        let doc: yaml_serde::Value = yaml_serde::from_str(
             "transcription:\n  openai:\n    apiKey: ${OPENAI_API_KEY}\npolish:\n  apiKey: literal\n",
         )
         .unwrap();

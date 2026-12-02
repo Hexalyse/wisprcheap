@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
-use chrono::{Local, Utc};
+use jiff::Timestamp;
 
 use crate::audio::{loudest_window_db, pcm_duration_ms};
 use crate::clipboard;
@@ -102,7 +102,7 @@ fn delivered_feedback(delivered: Option<Delivered>) -> Feedback {
     }
 }
 
-fn new_entry(p: &Pipeline, pcm: &[i16], started_at: chrono::DateTime<Utc>) -> HistoryEntry {
+fn new_entry(p: &Pipeline, pcm: &[i16], started_at: Timestamp) -> HistoryEntry {
     HistoryEntry {
         ts: iso_timestamp(started_at),
         id: Some(uuid::Uuid::new_v4().to_string()),
@@ -165,7 +165,7 @@ fn timing_summary(entry: &HistoryEntry, llm_label: &str) -> String {
 /// Dictation: transcribe, polish (or translate), paste. With `retry` (from the tray), the text only goes to
 /// the clipboard, since focus is on the tray menu rather than on a text field.
 pub async fn process_dictation(sh: &Arc<Shared>, pcm: Arc<Vec<i16>>, retry: bool) {
-    let started_at = Utc::now();
+    let started_at = Timestamp::now();
     let p = sh.pipeline();
     if !is_usable_audio(sh, &p, &pcm) {
         return;
@@ -192,7 +192,7 @@ pub async fn process_dictation(sh: &Arc<Shared>, pcm: Arc<Vec<i16>>, retry: bool
             sh.record(&p, &entry);
             sh.set_last_failed(Some(LastFailed {
                 pcm: pcm.clone(),
-                ts: started_at.with_timezone(&Local),
+                ts: crate::history::to_local(started_at),
             }));
             sh.play(Cue::Error);
             sh.overlay_feedback(Feedback::Error);
@@ -316,7 +316,7 @@ pub async fn process_dictation(sh: &Arc<Shared>, pcm: Arc<Vec<i16>>, retry: bool
 
 /// Command mode: copy the selection, transcribe the spoken instruction, let the LLM rewrite or write, paste.
 pub async fn process_command(sh: &Arc<Shared>, pcm: Arc<Vec<i16>>) {
-    let started_at = Utc::now();
+    let started_at = Timestamp::now();
     let p = sh.pipeline();
     let Some(commander) = p.commander.as_ref() else {
         return;

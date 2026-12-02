@@ -164,9 +164,7 @@ fn is_set_kind(kind: &str) -> bool {
 }
 
 fn parse_server_ms(server_time: &str) -> Option<u64> {
-    chrono::DateTime::parse_from_rfc3339(server_time)
-        .ok()
-        .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+    crate::history::parse_timestamp(server_time).and_then(|t| u64::try_from(t.as_millisecond()).ok())
 }
 
 fn max_valid_hlc(st: &SyncState, max_ms: u64) -> Option<Hlc> {
@@ -551,9 +549,9 @@ impl Run<'_> {
         }
 
         // 9. This month's totals, every device.
-        let now = chrono::Local::now();
-        let month = now.format("%Y-%m").to_string();
-        let offset = i64::from(now.offset().local_minus_utc() / 60);
+        let now = crate::history::now_local();
+        let month = now.strftime("%Y-%m").to_string();
+        let offset = i64::from(now.offset().seconds() / 60);
         match self.client.stats(&month, &month, offset).await {
             Ok(stats) => {
                 self.out.month = stats.months.into_iter().find(|m| m.month == month);
@@ -565,7 +563,7 @@ impl Run<'_> {
         st.initialized = true;
         self.out.pending = st.pending.len() + st.history_inbox.len() + st.outbox.len() + clock_skew_pending;
         if self.out.pending == 0 {
-            st.last_sync = Some(crate::history::iso_timestamp(chrono::Utc::now()));
+            st.last_sync = Some(crate::history::iso_timestamp(jiff::Timestamp::now()));
         }
         self.clamp_clock_to_server(st);
         st.save(&self.ctx.state_dir).map_err(local_err)?;

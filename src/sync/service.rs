@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Local};
+use jiff::ZonedDateTime;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::time::Instant;
 use wisprcheap_sync::protocol::MonthStats;
@@ -34,19 +34,19 @@ pub enum Phase {
 #[derive(Debug, Clone, Default)]
 pub struct SyncStatus {
     pub phase: Phase,
-    pub last_sync: Option<DateTime<Local>>,
+    pub last_sync: Option<ZonedDateTime>,
     pub message: String,
     pub device_id: Option<String>,
     /// This month, every device (from the server).
     pub month: Option<MonthStats>,
     pub devices: usize,
-    pub retry_at: Option<DateTime<Local>>,
+    pub retry_at: Option<ZonedDateTime>,
 }
 
 impl SyncStatus {
     /// Tray line; None when sync is off.
     pub fn tray_line(&self) -> Option<String> {
-        let at = |t: &DateTime<Local>| t.format("%H:%M").to_string();
+        let at = |t: &ZonedDateTime| t.strftime("%H:%M").to_string();
         Some(match self.phase {
             Phase::Off => return None,
             Phase::Syncing => "Sync: syncing...".into(),
@@ -215,11 +215,11 @@ async fn task(
                         let device = Some(outcome.device_id.clone());
                         let last_sync = state::SyncState::load(&ctx.state_dir)
                             .last_sync
-                            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-                            .map(|at| at.with_timezone(&Local));
+                            .and_then(|s| crate::history::parse_timestamp(&s))
+                            .map(crate::history::to_local);
                         set(&|s| {
                             s.phase = if outcome.pending == 0 { Phase::Ok } else { Phase::Error };
-                            s.last_sync = last_sync;
+                            s.last_sync = last_sync.clone();
                             s.message = if outcome.pending == 0 { String::new() } else { outcome.summary() };
                             s.device_id = device.clone();
                             s.month = outcome.month.clone();
@@ -243,7 +243,10 @@ async fn task(
                             SyncError::NeedsKey(_) => (Phase::NeedsKey, None),
                             SyncError::Disabled => (Phase::Off, None),
                         };
-                        let retry_at = retry.map(|d| Local::now() + chrono::Duration::from_std(d).unwrap_or_default());
+                        let retry_at = retry.map(|d| {
+                            let now = crate::history::now_local();
+                            jiff::SignedDuration::try_from(d).ok().and_then(|d| now.checked_add(d).ok()).unwrap_or(now)
+                        });
                         match (&e, retry) {
                             (SyncError::Disabled, _) => {}
                             (_, Some(d)) => crate::warn!(
@@ -256,7 +259,7 @@ async fn task(
                         set(&|s| {
                             s.phase = phase;
                             s.message = message.clone();
-                            s.retry_at = retry_at;
+                            s.retry_at = retry_at.clone();
                         });
                         next = retry.map(|d| Instant::now() + d);
                     }

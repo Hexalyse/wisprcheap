@@ -1,6 +1,6 @@
 [package]
 name = "wisprcheap"
-version = "1.8.1"
+version = "1.8.2"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -26,7 +26,7 @@ path = "src/bin/wisprcheapw.rs"
 [dependencies]
 anyhow = "1"
 arboard = { version = "3.6", features = ["wayland-data-control"] }
-chrono = "0.4"
+jiff = "1"
 cpal = "0.18"
 dirs = "7"
 dotenvy = "0.15"
@@ -37,7 +37,7 @@ rpassword = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
-serde_yaml = "0.9"
+yaml_serde = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util", "signal"] }
 tray-icon = { version = "0.26", default-features = false }

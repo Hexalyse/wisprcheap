@@ -2,23 +2,46 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 
 pub fn now_s() -> i64 {
-    chrono::Utc::now().timestamp()
+    Timestamp::now().as_second()
 }
 
 pub fn now_ms() -> u64 {
-    chrono::Utc::now().timestamp_millis().max(0) as u64
+    Timestamp::now().as_millisecond().max(0) as u64
 }
 
 /// ISO UTC with milliseconds, like JavaScript's `toISOString()`.
 pub fn iso_now() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    iso_ms(Timestamp::now())
+}
+
+/// ISO UTC with milliseconds (`2026-01-02T03:04:05.678Z`).
+pub fn iso_ms(t: Timestamp) -> String {
+    utc_format(t, "%Y-%m-%dT%H:%M:%S%.3fZ")
 }
 
 pub fn iso_from_s(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0).map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default()
+    Timestamp::from_second(ts).map(|t| utc_format(t, "%Y-%m-%d %H:%M UTC")).unwrap_or_default()
+}
+
+/// Formats an instant in UTC with `strftime` directives.
+pub fn utc_format(t: Timestamp, format: &str) -> String {
+    jiff::fmt::strtime::format(format, t).unwrap_or_default()
+}
+
+/// Parses an RFC 3339 timestamp such as `2026-01-02T03:04:05.678Z` or `2026-01-02T04:04:05+01:00`.
+///
+/// jiff also accepts Temporal extensions (omitted seconds, bracketed zone annotations); those are
+/// rejected so stored timestamps keep the strict RFC 3339 shape clients send.
+pub fn parse_rfc3339(s: &str) -> Option<Timestamp> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[13] != b':' || b[16] != b':' || s.contains('[') {
+        return None;
+    }
+    s.parse().ok()
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {

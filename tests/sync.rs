@@ -114,7 +114,7 @@ async fn start_server(dir: &Path) -> (String, SharedState, Arc<Mutex<Faults>>) {
 }
 
 fn entry(id: Option<&str>, words: u64) -> String {
-    let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
+    let ts = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ");
     let id = id.map(|i| format!("\"id\":\"{i}\",")).unwrap_or_default();
     format!(
         "{{\"ts\":\"{ts}\",{id}\"durationSec\":3.2,\"transcription\":{{\"provider\":\"elevenlabs\",\"model\":\"scribe_v2\",\"ms\":800,\"keyterms\":2}},\
@@ -263,7 +263,7 @@ async fn scenario() {
     // --- Edits on B (remove a term, change a setting) reach A.
     b.edit(|y| {
         y.list_remove(&["dictionary"], &|v| v.get("term").and_then(|t| t.as_str()) == Some("pnpm")).unwrap();
-        y.set(&["polish", "model"], &serde_yaml::Value::String("gpt-5-mini".into())).unwrap();
+        y.set(&["polish", "model"], &yaml_serde::Value::String("gpt-5-mini".into())).unwrap();
     });
     let pushed = sync_once(&b.ctx).await.unwrap();
     assert_eq!(pushed.pushed.get("dict"), Some(&1));
@@ -287,7 +287,7 @@ async fn scenario() {
 
     // --- A different cleanup key on B gets a variable of its own on A (OPENAI key unchanged).
     std::fs::write(b.dir.join(".env"), format!("{}GROQ=gsk-B\n", b.text(".env"))).unwrap();
-    b.edit(|y| y.set(&["polish", "apiKey"], &serde_yaml::Value::String("${GROQ}".into())).unwrap());
+    b.edit(|y| y.set(&["polish", "apiKey"], &yaml_serde::Value::String("${GROQ}".into())).unwrap());
     sync_once(&b.ctx).await.unwrap();
     sync_once(&a.ctx).await.unwrap();
     let la = a.loaded();
@@ -351,7 +351,7 @@ async fn scenario() {
     // A key mismatch must produce an error, never local totals labelled as all-device totals.
     let original_key = a.loaded().config.sync.key;
     a.edit(|y| {
-        y.set(&["sync", "key"], &serde_yaml::Value::String(wisprcheap_sync::crypto::DataKey::generate().export()))
+        y.set(&["sync", "key"], &yaml_serde::Value::String(wisprcheap_sync::crypto::DataKey::generate().export()))
             .unwrap()
     });
     let reply = handle_request_at(
@@ -361,7 +361,7 @@ async fn scenario() {
     )
     .await;
     assert!(matches!(reply, Reply::Error(ref message) if message.contains("unlock")), "{reply:?}");
-    a.edit(|y| y.set(&["sync", "key"], &serde_yaml::Value::String(original_key)).unwrap());
+    a.edit(|y| y.set(&["sync", "key"], &yaml_serde::Value::String(original_key)).unwrap());
 
     // --- Interrupt page two: the first page's config changes must survive the advanced cursor.
     sync_once(&b.ctx).await.unwrap();
@@ -369,7 +369,7 @@ async fn scenario() {
     let la = a.loaded();
     let key = wisprcheap_sync::crypto::DataKey::import(&la.config.sync.key).unwrap();
     let client = wisprcheap::sync::client::Client::new(&url, &la.config.sync.token);
-    let ms = chrono::Utc::now().timestamp_millis() as u64 + 1000;
+    let ms = jiff::Timestamp::now().as_millisecond() as u64 + 1000;
     let changes: Vec<_> = (0..501)
         .map(|i| {
             let id = if i == 0 { "polish.model".into() } else { format!("unused-{i}") };
@@ -408,7 +408,7 @@ async fn scenario() {
     assert!(wisprcheap::sync::state::SyncState::load(&b.ctx.state_dir).history_inbox.iter().any(|c| c.id == remote_id));
     std::fs::remove_dir(b.dir.join("history.jsonl")).unwrap();
     std::fs::rename(b.dir.join("saved-history.jsonl"), b.dir.join("history.jsonl")).unwrap();
-    b.edit(|y| y.set(&["polish", "model"], &serde_yaml::Value::String("after-recovery".into())).unwrap());
+    b.edit(|y| y.set(&["polish", "model"], &yaml_serde::Value::String("after-recovery".into())).unwrap());
     faults.lock().unwrap().push = true;
     assert!(matches!(sync_once(&b.ctx).await, Err(SyncError::Server(_))));
     assert_eq!(b.text("history.jsonl").matches(remote_id).count(), 1);
@@ -449,8 +449,8 @@ async fn scenario() {
     let mut skew_entry = entry(Some(skew_entry_id), 8);
     skew_entry = skew_entry.replacen("{", "{\"audioFile\":\"C:/Users/alice/recordings/failed.wav\",", 1);
     std::fs::write(a.dir.join("history.jsonl"), format!("{}{skew_entry}", a.text("history.jsonl"))).unwrap();
-    a.edit(|y| y.set(&["polish", "model"], &serde_yaml::Value::String("skew-recovered".into())).unwrap());
-    let fast_ms = || chrono::Utc::now().timestamp_millis() as u64 + 3_600_000;
+    a.edit(|y| y.set(&["polish", "model"], &yaml_serde::Value::String("skew-recovered".into())).unwrap());
+    let fast_ms = || jiff::Timestamp::now().as_millisecond() as u64 + 3_600_000;
     let skewed = wisprcheap::sync::engine::sync_once_with_clock(&a.ctx, &fast_ms).await.unwrap();
     assert_eq!(skewed.uploaded, 0);
     assert!(skewed.pending >= 2, "both setting and history must stay pending: {skewed:?}");

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
+use jiff::SignedDuration;
 use rusqlite::{Connection, params};
 use wisprcheap_sync::protocol::{DeviceMonth, MonthStats};
 use wisprcheap_sync::stats::{HistoryStats, MODE_COMMAND, STATUS_FAILED, STATUS_OK};
@@ -44,7 +44,7 @@ impl Row {
 
 /// Store numeric reporting fields once, rather than decoding every history JSON on every page.
 pub fn index_history(conn: &Connection, user_id: &str, id: &str, stats: &HistoryStats) -> Result<()> {
-    let timestamp = DateTime::parse_from_rfc3339(&stats.ts)?;
+    let timestamp = crate::util::parse_rfc3339(&stats.ts).ok_or_else(|| anyhow::anyhow!("invalid timestamp"))?;
     let (stt, llm, total) = stats.recomputed_costs();
     let row = Row {
         entry_id: id.into(),
@@ -58,7 +58,7 @@ pub fn index_history(conn: &Connection, user_id: &str, id: &str, stats: &History
         "UPDATE history_stats SET timestamp_ms=?3, ts=?4, mode=?5, status=?6, provider=?7, stt_model=?8, llm_model=?9, \
          words=?10, duration_sec=?11, stt_ms=?12, llm_ms=?13, resolved_stt=?14, resolved_llm=?15, resolved_total=?16, unknown_price=?17, \
          cost_stt=?18, cost_llm=?19, cost_total=?20 WHERE user_id=?1 AND entry_id=?2",
-        params![user_id, id, timestamp.timestamp_millis(), timestamp.with_timezone(&Utc).to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        params![user_id, id, timestamp.as_millisecond(), crate::util::iso_ms(timestamp),
             stats.mode, stats.status, stats.stt_provider, stats.stt_model, stats.llm_model,
             stats.words.min(i64::MAX as u64) as i64, stats.duration_sec, stats.stt_ms.min(i64::MAX as u64) as i64, stats.llm_ms.map(|v| v.min(i64::MAX as u64) as i64), row.stt(), row.llm(), row.total(), row.unknown_price() as i64,
             stt, llm, total],
@@ -115,15 +115,16 @@ pub fn rows(conn: &Connection, user_id: &str, from_iso: &str, to_iso: &str, limi
 
 /// `YYYY-MM` of an ISO timestamp shifted by `offset_min` minutes.
 pub fn month_of(ts: &str, offset_min: i64) -> Option<String> {
-    let t = DateTime::parse_from_rfc3339(ts).ok()?.with_timezone(&Utc) + Duration::minutes(offset_min);
-    Some(t.format("%Y-%m").to_string())
+    let t = crate::util::parse_rfc3339(ts)?.checked_add(SignedDuration::from_mins(offset_min)).ok()?;
+    Some(crate::util::utc_format(t, "%Y-%m"))
 }
 
 /// First instant (UTC ISO) of month `YYYY-MM` in the given offset.
 pub fn month_start_iso(month: &str, offset_min: i64) -> Option<String> {
-    let t = DateTime::parse_from_rfc3339(&format!("{month}-01T00:00:00Z")).ok()?.with_timezone(&Utc)
-        - Duration::minutes(offset_min);
-    Some(t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+    let t = crate::util::parse_rfc3339(&format!("{month}-01T00:00:00Z"))?
+        .checked_sub(SignedDuration::from_mins(offset_min))
+        .ok()?;
+    Some(crate::util::iso_ms(t))
 }
 
 pub fn next_month(month: &str) -> Option<String> {

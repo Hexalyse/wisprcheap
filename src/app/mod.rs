@@ -857,7 +857,7 @@ impl Actor {
         };
         info!(
             "Retrying the recording from {}...",
-            failed.ts.format("%-I:%M:%S %p")
+            failed.ts.strftime("%-I:%M:%S %p")
         );
         self.shared.enqueue(Job::Dictation {
             pcm: failed.pcm,

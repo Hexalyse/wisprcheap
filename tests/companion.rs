@@ -79,7 +79,7 @@ async fn ipc_round_trips_large_unicode_documents_and_preserves_explicit_null() {
         panic!("save response");
     };
     let source = std::fs::read_to_string(&saved.path).unwrap();
-    let yaml: Value = serde_yaml::from_str(&source).unwrap();
+    let yaml: Value = yaml_serde::from_str(&source).unwrap();
     assert!(source.contains("# keep me"));
     assert!(yaml["polish"].get("temperature").unwrap().is_null());
     assert!(yaml["command"].get("temperature").is_none());

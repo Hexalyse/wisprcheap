@@ -1,6 +1,6 @@
 [package]
 name = "wisprcheap-server"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 license = "MIT"
 description = "Self-hostable sync server for wisprcheap (desktop and Android)."
@@ -13,8 +13,6 @@ argon2 = "0.6"
 askama = "0.16"
 axum = "0.8"
 base64 = "0.23"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
@@ -26,6 +24,7 @@ sha2 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

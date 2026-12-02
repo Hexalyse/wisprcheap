@@ -45,7 +45,7 @@ pub fn backup(database: &Db, dir: &Path) -> Result<PathBuf> {
     db::meta_set(&database.lock(), "backup_last_attempt", &now_s().to_string())?;
     let operation = || -> Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
-        let target = dir.join(format!("wisprcheap-{}.db", chrono::Utc::now().format("%Y%m%d-%H%M%S-%f")));
+        let target = dir.join(format!("wisprcheap-{}.db", crate::util::utc_format(jiff::Timestamp::now(), "%Y%m%d-%H%M%S-%N")));
         if let Err(e) = database.backup_to(&target) {
             let _ = std::fs::remove_file(&target);
             return Err(e);

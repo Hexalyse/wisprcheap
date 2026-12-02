@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
-use serde_yaml::Value;
+use yaml_serde::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddTermResult {
@@ -64,7 +64,7 @@ fn yaml_scalar(term: &str, flow: bool) -> String {
         format!("- {term}")
     };
     let plain_ok = matches!(
-        serde_yaml::from_str::<Value>(&probe),
+        yaml_serde::from_str::<Value>(&probe),
         Ok(Value::Sequence(seq)) if seq.len() == 1 && seq[0].as_str() == Some(term)
     );
     if plain_ok {
@@ -287,7 +287,7 @@ pub fn add_dictionary_term(file: &Path, raw_term: &str) -> Result<(String, AddTe
     let parsed: Value = if source.trim().is_empty() {
         Value::Null
     } else {
-        serde_yaml::from_str(&source).map_err(|e| anyhow!("can't edit {}: {e}", file.display()))?
+        yaml_serde::from_str(&source).map_err(|e| anyhow!("can't edit {}: {e}", file.display()))?
     };
     let existing = dictionary_terms(&parsed);
     if existing
@@ -301,7 +301,7 @@ pub fn add_dictionary_term(file: &Path, raw_term: &str) -> Result<(String, AddTe
     let updated = insert_item(&source, &term).ok_or_else(unsafe_err)?;
 
     // Never write a file we can't read back correctly: same document, one more term.
-    let reparsed: Value = serde_yaml::from_str(&updated).map_err(|_| unsafe_err())?;
+    let reparsed: Value = yaml_serde::from_str(&updated).map_err(|_| unsafe_err())?;
     let mut expected = existing;
     expected.push(term.clone());
     let original_rest = if parsed.is_null() {

@@ -7,7 +7,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow, bail};
-use chrono::{DateTime, Duration, Local};
+use jiff::ToSpan;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -639,7 +640,7 @@ fn config_document_unlocked(args: &ConfigArgs) -> Result<ConfigDocument> {
         .clone()
         .unwrap_or_else(|| loaded.base_dir.join("config.yaml"));
     let source = source_at(&path)?;
-    let raw: Value = serde_yaml::from_str(&source)?;
+    let raw: Value = yaml_serde::from_str(&source)?;
     let defaults = serde_json::to_value(&loaded.config)?;
     let mut fields = BTreeMap::new();
     for spec in SETTINGS {
@@ -718,7 +719,7 @@ pub fn save_config(
         }
         let keys: Vec<_> = change.path.split('.').collect();
         match &change.value {
-            Some(value) => yaml.set(&keys, &serde_yaml::to_value(value)?)?,
+            Some(value) => yaml.set(&keys, &yaml_serde::to_value(value)?)?,
             None => yaml.remove(&keys)?,
         }
     }
@@ -800,6 +801,11 @@ impl std::fmt::Display for ActivityScope {
     }
 }
 
+/// `date` minus `days` days, clamped to the earliest representable date.
+fn days_before(date: Date, days: i64) -> Date {
+    date.checked_sub(days.clamp(0, 7_000_000).days()).unwrap_or(Date::MIN)
+}
+
 pub fn activity(
     entries: &[HistoryEntry],
     query: &str,
@@ -808,8 +814,9 @@ pub fn activity(
     scope: ActivityScope,
     device_id: Option<&str>,
 ) -> Activity {
-    let now = Local::now();
-    let cutoff = days.map(|d| now.date_naive() - Duration::days(d.saturating_sub(1) as i64));
+    let tz = jiff::tz::TimeZone::system();
+    let today = crate::history::now_local().date();
+    let cutoff = days.map(|d| days_before(today, i64::from(d.saturating_sub(1))));
     let mut totals = Totals::default();
     let mut daily = BTreeMap::<String, StatRow>::new();
     let mut months = BTreeMap::<String, StatRow>::new();
@@ -826,9 +833,7 @@ pub fn activity(
         {
             continue;
         }
-        let date = DateTime::parse_from_rfc3339(&entry.ts)
-            .ok()
-            .map(|d| d.with_timezone(&Local).date_naive());
+        let date = crate::history::parse_timestamp(&entry.ts).map(|t| tz.to_datetime(t).date());
         if cutoff.is_some_and(|c| date.is_none_or(|d| d < c)) {
             continue;
         }
@@ -868,10 +873,10 @@ pub fn activity(
             row.usd += cost;
         };
         if let Some(date) = date {
-            if date >= now.date_naive() - Duration::days(29) {
-                add(&mut daily, date.format("%Y-%m-%d").to_string());
+            if date >= days_before(today, 29) {
+                add(&mut daily, date.to_string());
             }
-            add(&mut months, date.format("%Y-%m").to_string());
+            add(&mut months, date.strftime("%Y-%m").to_string());
         }
         let stt = models
             .entry(entry.transcription.model.clone())
@@ -921,14 +926,14 @@ pub fn activity(
     }
     let count = matches.len();
     // Synced/imported entries need not arrive in chronological order.
-    matches.sort_by_cached_key(|entry| DateTime::parse_from_rfc3339(&entry.ts).ok());
+    matches.sort_by_cached_key(|entry| crate::history::parse_timestamp(&entry.ts));
     let entries = matches.into_iter().rev().take(200).collect();
     for offset in (0..30).rev() {
-        let date = now.date_naive() - Duration::days(offset);
+        let date = days_before(today, offset);
         if cutoff.is_some_and(|c| date < c) {
             continue;
         }
-        let label = date.format("%Y-%m-%d").to_string();
+        let label = date.to_string();
         daily.entry(label.clone()).or_insert(StatRow {
             label,
             words: 0,
@@ -1126,10 +1131,10 @@ mod tests {
     fn choices_are_values_the_config_accepts() {
         use crate::config::{OverlayStyle, Provider};
         for choice in OVERLAY_STYLES {
-            serde_yaml::from_str::<OverlayStyle>(choice.value).unwrap();
+            yaml_serde::from_str::<OverlayStyle>(choice.value).unwrap();
         }
         for choice in PROVIDERS {
-            serde_yaml::from_str::<Provider>(choice.value).unwrap();
+            yaml_serde::from_str::<Provider>(choice.value).unwrap();
         }
         // the config's spellings pick the same entry
         assert_eq!(
@@ -1201,7 +1206,7 @@ mod tests {
     #[test]
     fn activity_includes_failures_unknown_prices_and_stage_latency() {
         let mut success = HistoryEntry {
-            ts: Local::now().to_rfc3339(),
+            ts: crate::history::now_local().strftime("%Y-%m-%dT%H:%M:%S%.f%:z").to_string(),
             words: 20,
             duration_sec: 6.0,
             ..Default::default()
@@ -1231,7 +1236,7 @@ mod tests {
     #[test]
     fn device_scope_filters_every_summary_and_history_before_search() {
         let mut local = HistoryEntry {
-            ts: Local::now().to_rfc3339(),
+            ts: crate::history::now_local().strftime("%Y-%m-%dT%H:%M:%S%.f%:z").to_string(),
             words: 10,
             duration_sec: 60.0,
             ..Default::default()
