@@ -38,7 +38,7 @@ transcription:
     keyterms: true         # send the dictionary as keyterms (+$0.05 per audio hour)
     noVerbatim: true       # let Scribe itself remove filler words and false starts
     numbersFormat: digits  # digits | words | auto (Scribe v3 only)
-    secondaryLanguages: [] # extra spoken languages for mixed-language audio, e.g. [en, fr] (Scribe v3 only)
+    secondaryLanguages: [] # extra spoken languages alongside transcription.language, e.g. [en] when language is fr (Scribe v3 only; requires language != auto)
   openai:
     apiKey: ${OPENAI_API_KEY}
     baseUrl: https://api.openai.com/v1

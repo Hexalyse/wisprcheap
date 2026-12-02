@@ -87,6 +87,13 @@ impl Transcriber {
                         "[transcribe] secondaryLanguages is only supported by Scribe v3; ignored for model {}.",
                         opts.model
                     );
+                } else if is_scribe_v3(&opts.model)
+                    && !opts.secondary_languages.is_empty()
+                    && (t.language.trim().is_empty() || t.language.trim().eq_ignore_ascii_case("auto"))
+                {
+                    crate::warn!(
+                        "[transcribe] secondaryLanguages requires transcription.language to be set (not auto); ignored unless a translation pair sets a source language."
+                    );
                 }
                 Self {
                     provider: Provider::Elevenlabs,
@@ -148,12 +155,15 @@ impl Transcriber {
                     if let Some(fmt) = opts.numbers_format.api_value() {
                         form = form.text("numbers_format", fmt);
                     }
-                    let primary_canon = primary.and_then(canonical_language);
-                    for code in &opts.secondary_languages {
-                        if primary_canon.as_deref() == Some(code.as_str()) {
-                            continue;
+                    // ElevenLabs returns HTTP 500 when secondary_language_codes is sent without language_code.
+                    if let Some(primary) = primary {
+                        let primary_canon = canonical_language(primary);
+                        for code in &opts.secondary_languages {
+                            if primary_canon.as_deref() == Some(code.as_str()) {
+                                continue;
+                            }
+                            form = form.text("secondary_language_codes", code.clone());
                         }
-                        form = form.text("secondary_language_codes", code.clone());
                     }
                 }
                 for term in keyterms {
@@ -312,7 +322,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scribe_v3_auto_language_keeps_all_secondary_and_auto_numbers_omits_param() {
+    async fn scribe_v3_auto_language_omits_secondary_and_auto_numbers_omits_param() {
         let mut cfg = Config::default();
         cfg.transcription.language = "auto".into();
         cfg.transcription.elevenlabs.numbers_format = NumbersFormat::Auto;
@@ -321,9 +331,10 @@ mod tests {
         let fields = capture_elevenlabs_fields(cfg.clone(), &[], None).await;
         assert!(values(&fields, "language_code").is_empty());
         assert!(values(&fields, "numbers_format").is_empty());
-        assert_eq!(values(&fields, "secondary_language_codes"), vec!["en", "fr"]);
+        // Omitted without a primary language_code (ElevenLabs rejects it with HTTP 500).
+        assert!(values(&fields, "secondary_language_codes").is_empty());
 
-        // Translation-pair override ("en") filters "en" out of secondary_language_codes.
+        // Translation-pair override ("en") enables secondary_language_codes and filters "en" out.
         let fields = capture_elevenlabs_fields(cfg, &[], Some("en")).await;
         assert_eq!(values(&fields, "language_code"), vec!["en"]);
         assert_eq!(values(&fields, "secondary_language_codes"), vec!["fr"]);

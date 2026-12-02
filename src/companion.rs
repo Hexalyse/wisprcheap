@@ -301,7 +301,7 @@ fields![
         "transcription.elevenlabs.secondaryLanguages",
         "Secondary languages",
         List,
-        "Comma-separated ISO codes for mixed-language audio, for example en, fr (Scribe v3 only)"
+        "Comma-separated ISO codes for mixed-language audio, for example en (Scribe v3 only; requires Spoken language to be set, not auto)"
     ),
     (
         "Speech-to-text",
