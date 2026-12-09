@@ -5,6 +5,7 @@ mod settings_scroll;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use iced::widget::{
@@ -168,16 +169,19 @@ struct App {
     capture_started: bool,
 }
 
-fn settings_sections() -> Vec<&'static str> {
-    SETTINGS
-        .iter()
-        .map(|spec| spec.section)
-        .fold(Vec::new(), |mut sections, section| {
-            if !sections.contains(&section) {
-                sections.push(section);
-            }
-            sections
-        })
+fn settings_sections() -> &'static [&'static str] {
+    static SECTIONS: OnceLock<Vec<&'static str>> = OnceLock::new();
+    SECTIONS.get_or_init(|| {
+        SETTINGS
+            .iter()
+            .map(|spec| spec.section)
+            .fold(Vec::new(), |mut sections, section| {
+                if !sections.contains(&section) {
+                    sections.push(section);
+                }
+                sections
+            })
+    })
 }
 
 fn main() -> iced::Result {
@@ -414,7 +418,7 @@ impl App {
             }
             Message::Section(section) => {
                 self.section = section.clone();
-                if let Some(offset) = self.settings_scroll.anchor(&section, &settings_sections()) {
+                if let Some(offset) = self.settings_scroll.anchor(&section, settings_sections()) {
                     self.pending_section = None;
                     return scroll_settings(offset);
                 }
@@ -423,12 +427,14 @@ impl App {
             Message::SettingsMeasured(section, height) => {
                 self.settings_scroll.measure(section, height);
                 if let Some(section) = &self.pending_section {
-                    if let Some(offset) = self.settings_scroll.anchor(section, &settings_sections())
+                    if let Some(offset) = self.settings_scroll.anchor(section, settings_sections())
                     {
                         self.pending_section = None;
                         return scroll_settings(offset);
                     }
-                } else if let Some(section) = self.settings_scroll.active(&settings_sections()) {
+                } else if let Some(section) = self.settings_scroll.active(settings_sections())
+                    && self.section != section
+                {
                     self.section = section.into();
                 }
             }
@@ -438,7 +444,9 @@ impl App {
                     viewport.bounds().height,
                     viewport.content_bounds().height,
                 );
-                if let Some(section) = self.settings_scroll.active(&settings_sections()) {
+                if let Some(section) = self.settings_scroll.active(settings_sections())
+                    && self.section != section
+                {
                     self.section = section.into();
                 }
             }
@@ -481,7 +489,9 @@ impl App {
                     }
                 }
                 Reply::Status(status) => {
-                    self.status = status;
+                    if self.status != status {
+                        self.status = status;
+                    }
                     self.polling = false;
                 }
                 Reply::Devices(devices) => self.devices = devices,
@@ -705,7 +715,7 @@ impl App {
                             .position(|section| *section == self.section)
                             .and_then(|index| sections.get(index + 1))
                         {
-                            if let Some(offset) = self.settings_scroll.anchor(next, &sections) {
+                            if let Some(offset) = self.settings_scroll.anchor(next, sections) {
                                 // Scroll without selecting a menu item: captures also verify scroll tracking.
                                 return scroll_settings(offset).chain(delayed(Message::Capture));
                             }
@@ -834,9 +844,11 @@ impl App {
                 Page::Log => self.logs(),
             }
         };
-        let mut content = column![header, space().height(8)].spacing(12);
+        // Keep banners inside `top` so `body` stays at a fixed child index and Iced preserves
+        // scrollable widget state when notices or confirmation bars appear and disappear.
+        let mut top = column![header, space().height(8)].spacing(12);
         if let Some(close) = self.confirm {
-            content = content.push(panel(
+            top = top.push(panel(
                 row![
                     text(if close {
                         "Unsaved edits. Discard them and close?"
@@ -856,14 +868,14 @@ impl App {
             ));
         }
         if !self.notice.is_empty() {
-            content = content.push(panel(text(&self.notice).size(14)));
+            top = top.push(panel(text(&self.notice).size(14)));
         }
         if self.document.is_none() {
-            content = content.push(text(
+            top = top.push(text(
                 "Loading settings… If loading fails, use your config file to correct the error.",
             ));
         }
-        content = content.push(body);
+        let mut content = column![top, body].spacing(12);
         if !self.dirty.is_empty() {
             content = content.push(panel(
                 row![
@@ -1121,7 +1133,7 @@ impl App {
 
     fn settings(&self) -> Element<'_, Message> {
         let mut sections = column![text("SECTIONS").size(11), space().height(4)].spacing(6);
-        for section in settings_sections() {
+        for &section in settings_sections() {
             sections = sections.push(
                 button(text(section).size(15))
                     .padding([9, 10])
@@ -1154,7 +1166,7 @@ impl App {
                 .on_resize(|size| Message::SettingsMeasured(settings_scroll::INTRO, size.height))
         ]
         .spacing(settings_scroll::GAP);
-        for section in settings_sections() {
+        for &section in settings_sections() {
             let mut group = column![text(section).size(24)].spacing(18);
             for spec in SETTINGS.iter().filter(|spec| spec.section == section) {
                 group = group.push(self.setting(spec));
@@ -1697,6 +1709,57 @@ mod lifecycle_tests {
         assert!(!app.close_after_save && !app.saving);
         assert!(app.dirty.contains("sounds.enabled"));
         assert_eq!(app.notice, "Save failed");
+    }
+
+    #[test]
+    fn settings_scrollable_state_survives_save_checkbox_reset_and_confirm() {
+        use iced::advanced::widget::Tree;
+        use iced::advanced::widget::tree;
+
+        let mut app = app();
+        let _ = app.update(Message::Page(Page::Settings));
+        let mut tree = Tree::new(app.view());
+
+        // root row -> [1] content container (delegates to content column) -> [1] body row -> [1] scrollable -> [0] body column
+        tree.children[1].children[1].children[1].children[0].state =
+            tree::State::new(0x5E77_1A65_u32);
+
+        let check_preserved = |app: &App, tree: &mut Tree, step: &str| {
+            tree.diff(app.view());
+            let node = &tree.children[1].children[1].children[1].children[0];
+            assert_eq!(
+                *node.state.downcast_ref::<u32>(),
+                0x5E77_1A65_u32,
+                "settings scrollable tree was recreated after {step}"
+            );
+        };
+
+        // 1. Toggle a checkbox (dirty bar appears below body).
+        let _ = app.update(Message::Bool("sounds.enabled".into(), false));
+        check_preserved(&app, &mut tree, "checkbox toggle");
+
+        // 2. Save settings (dirty bar disappears, Saved notice banner appears above body).
+        let _ = app.update(Message::Save);
+        check_preserved(&app, &mut tree, "save start");
+        let doc = app.document.clone().unwrap();
+        let _ = app.update(Message::Saved(Reply::Config(doc)));
+        assert!(!app.notice.is_empty());
+        check_preserved(&app, &mut tree, "save completion");
+
+        // 3. Toggle a checkbox while Saved notice is visible (notice clears, dirty bar appears).
+        let _ = app.update(Message::Bool("sounds.enabled".into(), true));
+        assert!(app.notice.is_empty());
+        check_preserved(&app, &mut tree, "checkbox toggle clearing notice");
+
+        // 4. Reset a setting (reset notice appears above body).
+        let _ = app.update(Message::Reset("sounds.enabled".into()));
+        assert!(!app.notice.is_empty());
+        check_preserved(&app, &mut tree, "reset notice");
+
+        // 5. Request close with unsaved changes (confirm banner appears above body).
+        let _ = app.update(Message::Close);
+        assert_eq!(app.confirm, Some(true));
+        check_preserved(&app, &mut tree, "close confirmation banner");
     }
 
     #[test]

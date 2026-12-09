@@ -6,7 +6,7 @@ Closing the window exits `wisprcheap-ui`; the background dictation app and nativ
 Quitting dictation from the tray or CLI also requests a close of the companion for that instance.
 Unsaved edits retain their confirmation; a save already in progress finishes before the window closes.
 
-The companion uses Iced 0.14 with Tiny Skia, X11/Wayland window support, and no webview or GPU renderer.
+The companion uses Iced 0.14 with WGPU hardware acceleration (falling back to Tiny Skia software rendering), X11/Wayland window support, and no webview.
 It is a separate Cargo package. The background package has no Iced dependency; Winit is used only for
 the Windows native event loop, while Linux awaits the UI channel on GLib's main context.
 The optional UI polls runtime status every two seconds while open. History, config and log reads run
