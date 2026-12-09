@@ -6709,7 +6709,7 @@ dependencies = [
 
 [[package]]
 name = "wisprcheap"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6791,7 +6791,7 @@ dependencies = [
 
 [[package]]
 name = "wisprcheap-ui"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "iced",
  "png",

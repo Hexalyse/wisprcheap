@@ -1,6 +1,6 @@
 [package]
 name = "wisprcheap-ui"
-version = "1.9.1"
+version = "1.9.2"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -8,10 +8,7 @@ description = "On-demand desktop settings and activity companion for WisprCheap"
 
 [dependencies]
 wisprcheap = { path = ".." }
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "canvas", "x11", "wayland"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "canvas", "x11", "wayland", "advanced"] }
 serde_json = "1"
 png = "0.18"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
-
-[dev-dependencies]
-iced = { version = "0.14", default-features = false, features = ["advanced"] }

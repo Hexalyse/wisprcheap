@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod chart;
+mod scroll_speed;
 mod settings_scroll;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1007,7 +1008,7 @@ impl App {
             ]
             .spacing(10),
         );
-        scrollable(body).spacing(16).height(Length::Fill).into()
+        scroll_speed::fast_scroll(scrollable(body).spacing(16).height(Length::Fill))
     }
 
     fn history(&self) -> Element<'_, Message> {
@@ -1128,7 +1129,7 @@ impl App {
                 }
             }
         }
-        scrollable(entries).spacing(16).height(Length::Fill).into()
+        scroll_speed::fast_scroll(scrollable(entries).spacing(16).height(Length::Fill))
     }
 
     fn settings(&self) -> Element<'_, Message> {
@@ -1194,17 +1195,21 @@ impl App {
             );
         }
         row![
-            container(scrollable(sections).spacing(8).height(Length::Fill))
-                .padding(12)
-                .width(168)
-                .height(Length::Fill)
-                .style(container::bordered_box),
-            scrollable(body)
-                .id("settings-fields")
-                .on_scroll(Message::SettingsScrolled)
-                .spacing(16)
-                .width(Length::Fill)
-                .height(Length::Fill)
+            container(scroll_speed::fast_scroll(
+                scrollable(sections).spacing(8).height(Length::Fill)
+            ))
+            .padding(12)
+            .width(168)
+            .height(Length::Fill)
+            .style(container::bordered_box),
+            scroll_speed::fast_scroll(
+                scrollable(body)
+                    .id("settings-fields")
+                    .on_scroll(Message::SettingsScrolled)
+                    .spacing(16)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+            )
         ]
         .spacing(22)
         .height(Length::Fill)
@@ -1291,7 +1296,7 @@ impl App {
                 .size(13),
             )
             .push(self.list_rows(List::Pairs));
-        scrollable(body).spacing(16).height(Length::Fill).into()
+        scroll_speed::fast_scroll(scrollable(body).spacing(16).height(Length::Fill))
     }
 
     fn list_view(&self, list: List) -> Element<'_, Message> {
@@ -1306,10 +1311,11 @@ impl App {
                 "Price overrides are in USD. Use per-minute pricing for speech models, or input/output prices per million tokens for cleanup models. Changes affect future recordings."
             }
         };
-        scrollable(column![text(hint).size(14), self.list_rows(list)].spacing(18))
-            .spacing(16)
-            .height(Length::Fill)
-            .into()
+        scroll_speed::fast_scroll(
+            scrollable(column![text(hint).size(14), self.list_rows(list)].spacing(18))
+                .spacing(16)
+                .height(Length::Fill),
+        )
     }
 
     fn list_rows(&self, list: List) -> Element<'_, Message> {
@@ -1361,9 +1367,11 @@ impl App {
                 button("Copy log").on_press(Message::Copy(lines.clone()))
             ]
             .spacing(10),
-            scrollable(text(lines).font(iced::Font::MONOSPACE).size(13))
-                .spacing(16)
-                .height(Length::Fill)
+            scroll_speed::fast_scroll(
+                scrollable(text(lines).font(iced::Font::MONOSPACE).size(13))
+                    .spacing(16)
+                    .height(Length::Fill)
+            )
         ]
         .spacing(15)
         .into()
