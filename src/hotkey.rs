@@ -2,6 +2,7 @@
 //!
 //! Hold the dictation combo to record, release to stop; double-tap it for hands-free.
 //! Holding the command combo (which usually extends the dictation one, e.g. Ctrl+Win+Alt) records a command instead.
+//! The hands-free combo does the same as the double-tap in one press: press it to record, again to stop.
 //! The add-word combo fires once when pressed; a recording started by the shared keys is discarded.
 //!
 //! Never inject keys while the hotkey is held: any key combined with Ctrl+Win can trigger a Windows
@@ -210,6 +211,7 @@ fn to_combo(keys: &[String]) -> Result<Option<Combo>> {
 pub fn validate(opts: &HotkeyConfig) -> Result<()> {
     to_combo(&opts.keys)?;
     to_combo(&opts.command_keys)?;
+    to_combo(&opts.hands_free_keys)?;
     to_combo(&opts.add_word_keys)?;
     Ok(())
 }
@@ -235,7 +237,7 @@ pub enum HotkeyEvent {
     Mode(Mode),
     /// Stop recording and process it.
     Stop(Mode),
-    /// The recording switched to hands-free (double-tap).
+    /// The recording switched to hands-free (double-tap, or the hands-free shortcut while holding).
     Lock,
     /// Discard the recording.
     Cancel(CancelReason),
@@ -277,6 +279,7 @@ pub struct PushToTalk {
     opts: HotkeyConfig,
     dictation: Combo,
     command: Option<Combo>,
+    hands_free: Option<Combo>,
     add_word: Option<Combo>,
     all_codes: HashSet<KeyCode>,
     pressed: HashMap<KeyCode, Press>,
@@ -294,6 +297,7 @@ impl PushToTalk {
             opts: opts.clone(),
             dictation: Vec::new(),
             command: None,
+            hands_free: None,
             add_word: None,
             all_codes: HashSet::new(),
             pressed: HashMap::new(),
@@ -312,15 +316,22 @@ impl PushToTalk {
     pub fn configure(&mut self, opts: &HotkeyConfig) -> Result<()> {
         let dictation = to_combo(&opts.keys)?.unwrap_or_default();
         let command = to_combo(&opts.command_keys)?;
+        let hands_free = to_combo(&opts.hands_free_keys)?;
         let add_word = to_combo(&opts.add_word_keys)?;
-        self.all_codes = [Some(&dictation), command.as_ref(), add_word.as_ref()]
-            .into_iter()
-            .flatten()
-            .flat_map(|combo| combo.iter().flat_map(|g| g.iter().copied()))
-            .collect();
+        self.all_codes = [
+            Some(&dictation),
+            command.as_ref(),
+            hands_free.as_ref(),
+            add_word.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|combo| combo.iter().flat_map(|g| g.iter().copied()))
+        .collect();
         self.opts = opts.clone();
         self.dictation = dictation;
         self.command = command;
+        self.hands_free = hands_free;
         self.add_word = add_word;
         self.reset();
         Ok(())
@@ -334,6 +345,12 @@ impl PushToTalk {
         self.command
             .as_ref()
             .map(|_| self.opts.command_keys.join(" + "))
+    }
+
+    pub fn hands_free_label(&self) -> Option<String> {
+        self.hands_free
+            .as_ref()
+            .map(|_| self.opts.hands_free_keys.join(" + "))
     }
 
     pub fn add_word_label(&self) -> Option<String> {
@@ -433,6 +450,7 @@ impl PushToTalk {
             out = self.release(&missed, now);
         }
         let was_session = self.session_held();
+        let was_hands_free = self.held(self.hands_free.as_ref());
         let was_add_word = self.held(self.add_word.as_ref());
         self.pressed.insert(
             code,
@@ -468,7 +486,9 @@ impl PushToTalk {
             return out;
         }
 
-        if !was_session && self.session_held() {
+        if !was_hands_free && self.held(self.hands_free.as_ref()) {
+            self.on_hands_free_down(was_session, &mut out);
+        } else if !was_session && self.session_held() {
             self.on_combo_down(now, &mut out);
         } else if self.state == State::Holding
             && self.mode == Mode::Dictation
@@ -530,6 +550,30 @@ impl PushToTalk {
         }
     }
 
+    /// `was_session`: the dictation or command shortcut was already held before this press.
+    fn on_hands_free_down(&mut self, was_session: bool, out: &mut Output) {
+        match self.state {
+            // With Ctrl+Win and Ctrl+Win+Space: Ctrl+Win already stopped the recording, don't start another.
+            State::Idle if was_session => {}
+            State::Idle => {
+                self.state = State::HandsFree;
+                self.mode = Mode::Dictation;
+                out.events.push(HotkeyEvent::Start(Mode::Dictation));
+            }
+            // The keys it shares with the dictation shortcut started the recording: it goes on.
+            State::Holding | State::TapPending if self.mode == Mode::Dictation => {
+                self.tap_generation += 1;
+                self.state = State::HandsFree;
+                out.events.push(HotkeyEvent::Lock);
+            }
+            State::HandsFree => {
+                self.state = State::Idle;
+                out.events.push(HotkeyEvent::Stop(Mode::Dictation));
+            }
+            _ => {}
+        }
+    }
+
     fn on_combo_up(&mut self, now: Instant, out: &mut Output) {
         if self.state != State::Holding {
             return;
@@ -562,6 +606,7 @@ mod tests {
     const F15: KeyCode = 0x5D;
     const F16: KeyCode = 0x63;
     const F17: KeyCode = 0x64;
+    const F18: KeyCode = 0x65;
 
     struct Harness {
         ptt: PushToTalk,
@@ -575,6 +620,7 @@ mod tests {
             let opts = HotkeyConfig {
                 keys: vec!["F13".into(), "F14".into()],
                 command_keys: vec!["F13".into(), "F14".into(), "F16".into()],
+                hands_free_keys: vec![],
                 add_word_keys: vec!["F13".into(), "F14".into(), "F17".into()],
                 hands_free_double_tap: true,
                 tap_max_ms: 250,
@@ -588,6 +634,21 @@ mod tests {
                 events: Vec::new(),
                 timer: None,
             }
+        }
+
+        fn with_hands_free(keys: &[&str]) -> Self {
+            let mut h = Self::new();
+            let mut opts = h.ptt.opts.clone();
+            opts.hands_free_keys = keys.iter().map(|k| k.to_string()).collect();
+            h.ptt.configure(&opts).unwrap();
+            h
+        }
+
+        fn tap(&mut self, codes: &[KeyCode]) {
+            self.down(codes);
+            self.sleep(50);
+            self.up(codes);
+            self.sleep(1000);
         }
 
         fn record(&mut self, out: Output) {
@@ -700,6 +761,66 @@ mod tests {
         h.down(&[F13, F14]);
         h.up(&[F14, F13]);
         assert_eq!(h.events, ["start:dictation", "lock", "stop:dictation"]);
+    }
+
+    #[test]
+    fn hands_free_shortcut_starts_and_stops() {
+        let mut h = Harness::with_hands_free(&["F18"]);
+        h.tap(&[F18]);
+        assert_eq!(h.ptt.state(), State::HandsFree);
+        h.tap(&[F15]); // typing doesn't cancel it
+        h.down(&[F18]);
+        h.sleep(600);
+        h.down(&[F18]); // auto-repeat
+        h.up(&[F18]);
+        assert_eq!(h.events, ["start:dictation", "stop:dictation"]);
+        // Each shortcut stops what the other started.
+        h.events.clear();
+        h.tap(&[F18]);
+        h.tap(&[F13, F14]);
+        assert_eq!(h.events, ["start:dictation", "stop:dictation"]);
+        h.events.clear();
+        h.down(&[F13, F14]);
+        h.up(&[F14, F13]);
+        h.tap(&[F13, F14]);
+        h.tap(&[F18]);
+        assert_eq!(h.events, ["start:dictation", "lock", "stop:dictation"]);
+        assert_eq!(h.ptt.state(), State::Idle);
+    }
+
+    #[test]
+    fn hands_free_shortcut_extending_the_dictation_one() {
+        for order in [[F13, F14, F18], [F18, F13, F14], [F13, F18, F14]] {
+            let mut h = Harness::with_hands_free(&["F13", "F14", "F18"]);
+            h.tap(&order);
+            assert_eq!(h.ptt.state(), State::HandsFree, "{order:?}");
+            h.tap(&order);
+            assert_eq!(h.ptt.state(), State::Idle, "{order:?}");
+            assert_eq!(h.events.first().unwrap(), "start:dictation");
+            assert_eq!(h.events.last().unwrap(), "stop:dictation");
+            let starts = h.events.iter().filter(|e| e.starts_with("start")).count();
+            assert_eq!(starts, 1, "{order:?} {:?}", h.events);
+        }
+        // The dictation shortcut alone still works as usual.
+        let mut h = Harness::with_hands_free(&["F13", "F14", "F18"]);
+        h.down(&[F13, F14]);
+        h.sleep(300);
+        h.up(&[F14, F13]);
+        assert_eq!(h.events, ["start:dictation", "stop:dictation"]);
+    }
+
+    #[test]
+    fn hands_free_shortcut_without_a_dictation_one() {
+        let mut h = Harness::with_hands_free(&["F18"]);
+        let mut opts = h.ptt.opts.clone();
+        opts.keys = vec![];
+        h.ptt.configure(&opts).unwrap();
+        h.tap(&[F18]);
+        h.tap(&[F18]);
+        assert_eq!(h.events, ["start:dictation", "stop:dictation"]);
+        h.ptt.set_enabled(false);
+        h.tap(&[F18]);
+        assert_eq!(h.events.len(), 2);
     }
 
     #[test]
@@ -837,6 +958,7 @@ mod tests {
             .configure(&HotkeyConfig {
                 keys: vec!["F15".into()],
                 command_keys: vec![],
+                hands_free_keys: vec![],
                 add_word_keys: vec![],
                 hands_free_double_tap: false,
                 tap_max_ms: 250,

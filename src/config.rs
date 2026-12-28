@@ -39,6 +39,8 @@ pub struct HotkeyConfig {
     pub keys: Vec<String>,
     /// Hold to speak an instruction that edits the selected text (or writes new text). [] disables it.
     pub command_keys: Vec<String>,
+    /// Press to record hands-free, press again to stop. [] disables it.
+    pub hands_free_keys: Vec<String>,
     /// Press to add the selected text to the dictionary. [] disables it.
     pub add_word_keys: Vec<String>,
     /// Double-tap the hotkey to record hands-free; tap once more to stop.
@@ -58,6 +60,7 @@ impl Default for HotkeyConfig {
         Self {
             keys: vec!["Ctrl".into(), "Win".into()],
             command_keys: vec!["Ctrl".into(), "Win".into(), "Alt".into()],
+            hands_free_keys: vec![],
             add_word_keys: vec!["Ctrl".into(), "Win".into(), "Shift".into()],
             hands_free_double_tap: true,
             tap_max_ms: 250,

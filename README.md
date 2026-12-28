@@ -7,7 +7,7 @@ cleaned up by a cheap LLM ("polish" pass), copied to the clipboard and pasted in
 This is a native Rust rewrite of the (now archived) [TypeScript/Node version](https://github.com/Hexalyse/wisprcheap-ts),
 with the same config file, prompts, history format and tray menu, plus an optional desktop companion.
 
-- Push-to-talk, or **double-tap** the hotkey for hands-free mode (tap again to stop)
+- Push-to-talk, or **double-tap** the hotkey for hands-free mode (tap again to stop), or an optional shortcut of its own
 - **Command mode** (Ctrl + Win + Alt): select text and say "make this more formal", "translate to English"...,
   or say "write a short reply saying I'll be late" with nothing selected
 - Dictionary of names and technical terms: sent to Scribe as `keyterms` (or to OpenAI as a `prompt`) and to the polish model.
@@ -187,6 +187,7 @@ unless `translation.model` is set (e.g. `gpt-6-sol` with `reasoningEffort: low` 
 | ---------------------------------------- | -------------------------------------------------------------- |
 | Hold Ctrl+Win, talk, release             | Rising beep, records, falling beep, pastes the result about 1-2 s later |
 | Tap Ctrl+Win twice quickly               | Triple beep: hands-free recording. Press Ctrl+Win again to finish |
+| Press the hands-free shortcut (`hotkey.handsFreeKeys`, not set by default) | Starts a hands-free recording at once. Press it again to finish |
 | Select text, hold Ctrl+Win+Alt, say an instruction, release | The selection is replaced by the rewritten text |
 | Same with nothing selected               | The requested text is written at the cursor                    |
 | Press Alt while dictating with Ctrl+Win  | Switches that recording to command mode (quick rising arpeggio) |

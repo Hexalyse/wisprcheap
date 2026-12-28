@@ -199,9 +199,14 @@ impl Shared {
             return;
         };
         let p = self.pipeline();
-        let (label, hands_free) = {
+        let (hint, hands_free) = {
             let h = self.hotkey.lock().unwrap();
-            (h.label(), h.state() == HotkeyState::HandsFree)
+            let hint = match (h.label(), h.hands_free_label()) {
+                (keys, _) if !keys.is_empty() => format!(" - hold {keys}"),
+                (_, Some(keys)) => format!(" - press {keys}"),
+                _ => String::new(),
+            };
+            (hint, h.state() == HotkeyState::HandsFree)
         };
         let pair = self.current_pair(&p);
         let translating = pair
@@ -230,11 +235,6 @@ impl Shared {
             } else if st.paused {
                 (IconName::Paused, "Paused".to_string())
             } else {
-                let hint = if label.is_empty() {
-                    String::new()
-                } else {
-                    format!(" - hold {label}")
-                };
                 (IconName::Idle, format!("Ready{translating}{hint}"))
             };
             (icon, text, overlay)

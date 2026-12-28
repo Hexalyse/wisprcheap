@@ -125,6 +125,13 @@ fields![
     ),
     (
         "General",
+        "hotkey.handsFreeKeys",
+        "Hands-free shortcut",
+        Keys,
+        "Press once to record, again to finish, for example F9 or Ctrl + Win + Space. Leave empty to disable"
+    ),
+    (
+        "General",
         "hotkey.addWordKeys",
         "Add-word shortcut",
         Keys,

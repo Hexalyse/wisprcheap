@@ -990,9 +990,14 @@ impl Actor {
     fn print_banner(&self, loaded: &LoadedConfig) {
         let p = self.shared.pipeline();
         let config = &p.config;
-        let (label, command_label, add_word_label) = {
+        let (label, command_label, hands_free_label, add_word_label) = {
             let h = self.shared.hotkey.lock().unwrap();
-            (h.label(), h.command_label(), h.add_word_label())
+            (
+                h.label(),
+                h.command_label(),
+                h.hands_free_label(),
+                h.add_word_label(),
+            )
         };
         let polish_info = if p.polisher.is_some() {
             let host = reqwest::Url::parse(&config.polish.base_url)
@@ -1041,6 +1046,9 @@ impl Actor {
                 "hold {c} for a command ({})",
                 loaded.command_llm.model
             ));
+        }
+        if let Some(h) = hands_free_label {
+            shortcuts.push(format!("press {h} to dictate hands-free, again to finish"));
         }
         if let Some(a) = add_word_label {
             shortcuts.push(format!("press {a} to add the selection to the dictionary"));

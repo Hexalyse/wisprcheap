@@ -10,6 +10,9 @@ hotkey:
   # Hold to speak an instruction: it rewrites the selected text ("make this more formal", "translate to English"),
   # or writes new text at the cursor when nothing is selected. Pressing Alt during a dictation switches to it. [] disables.
   commandKeys: [Ctrl, Win, Alt]
+  # Press once to dictate hands-free, press again to stop: same as the double-tap below, in one press.
+  # The key also reaches the focused app, so pick one you don't use: F9, ScrollLock, [Ctrl, Win, Space]... [] disables.
+  handsFreeKeys: []
   # Press to add the selected word to the dictionary below. [] disables.
   addWordKeys: [Ctrl, Win, Shift]
   # Double-tap the hotkey to dictate hands-free, tap it once more to stop.
