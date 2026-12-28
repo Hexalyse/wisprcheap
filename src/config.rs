@@ -357,8 +357,8 @@ pub struct OutputConfig {
     pub restore_clipboard: bool,
     /// Append a space so consecutive dictations don't run together.
     pub trailing_space: bool,
-    /// Linux: more window classes to treat as terminals, which paste with Ctrl+Shift+V and copy with
-    /// Ctrl+Shift+C (common terminals, and windows Omarchy tags `terminal`, are already known).
+    /// More window classes (or program names on Windows) to treat as terminals, which paste with
+    /// Ctrl+Shift+V and copy with Ctrl+Shift+C. Common terminals are already known.
     pub terminal_apps: Vec<String>,
 }
 
@@ -439,7 +439,7 @@ impl Default for HistoryConfig {
             path: "history.jsonl".into(),
             save_failed_audio: true,
             failed_audio_dir: "recordings".into(),
-            log_dictated_text: true,
+            log_dictated_text: false,
         }
     }
 }
@@ -739,8 +739,35 @@ fn resolve_llm(
     }
 }
 
+/// Whether the server is on this computer or the local network (Ollama, LM Studio...), and so may well
+/// not need an API key.
 pub fn is_local(url: &str) -> bool {
-    url.contains("localhost") || url.contains("127.0.0.1")
+    use std::net::{IpAddr, Ipv6Addr};
+    let Ok(url) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    match host.trim_matches(['[', ']']).parse() {
+        Ok(IpAddr::V4(ip)) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || (a == 100 && (64..128).contains(&b)) // Tailscale
+        }
+        Ok(IpAddr::V6(ip)) => {
+            ip == Ipv6Addr::LOCALHOST || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+        // A name without a dot ("nas", "localhost") is only known to the local network.
+        Err(_) => {
+            !host.is_empty()
+                && (!host.contains('.')
+                    || [".localhost", ".local", ".lan", ".home.arpa", ".internal"]
+                        .iter()
+                        .any(|suffix| host.ends_with(suffix)))
+        }
+    }
 }
 
 fn has_key(k: &Option<String>) -> bool {
@@ -1142,11 +1169,7 @@ mod tests {
     use super::*;
 
     fn load_str(yaml: &str) -> Result<LoadedConfig> {
-        let dir = std::env::temp_dir().join(format!(
-            "wisprcheap-test-{}-{}",
-            std::process::id(),
-            rand_suffix()
-        ));
+        let dir = std::env::temp_dir().join(format!("wisprcheap-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("config.yaml");
         std::fs::write(&file, yaml).unwrap();
@@ -1158,14 +1181,32 @@ mod tests {
         result
     }
 
-    fn rand_suffix() -> u128 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    }
-
     const KEYS: &str = "transcription:\n  elevenlabs:\n    apiKey: x\npolish:\n  apiKey: y\n";
+
+    #[test]
+    fn local_servers() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://[::1]:11434/v1",
+            "http://192.168.1.20:11434/v1",
+            "http://10.0.0.5/v1",
+            "http://100.101.102.103:11434/v1",
+            "http://nas:11434/v1",
+            "https://ollama.lan/v1",
+        ] {
+            assert!(is_local(url), "{url}");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "https://localhost.example.com/v1",
+            "https://api.example.com/v1?via=127.0.0.1",
+            "http://8.8.8.8/v1",
+            "",
+        ] {
+            assert!(!is_local(url), "{url}");
+        }
+    }
 
     #[test]
     fn defaults_apply() {
@@ -1176,7 +1217,14 @@ mod tests {
             loaded.config.transcription.elevenlabs.numbers_format,
             NumbersFormat::Digits
         );
-        assert!(loaded.config.transcription.elevenlabs.secondary_languages.is_empty());
+        assert!(
+            loaded
+                .config
+                .transcription
+                .elevenlabs
+                .secondary_languages
+                .is_empty()
+        );
         assert_eq!(loaded.config.polish.model, "gpt-6-luna");
         assert_eq!(
             loaded.config.polish.reasoning_effort.as_deref(),

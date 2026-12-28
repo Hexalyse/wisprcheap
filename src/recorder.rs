@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 
 use anyhow::{Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
 
 use crate::audio::{SAMPLE_RATE, f32_to_i16, resample};
 use crate::config::DeviceSetting;
@@ -121,16 +121,29 @@ pub struct Recorder {
     last_device_name: Option<String>,
 }
 
+/// Called once if the microphone stops working while recording (unplugged, taken over...).
+type OnFailure = Box<dyn FnOnce(String) + Send>;
+
+/// The stream goes on after these: a glitch, or the system moved it to another device.
+fn is_harmless(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied | ErrorKind::Xrun
+    )
+}
+
 fn build_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     buffer: Arc<Mutex<Vec<f32>>>,
+    on_failure: OnFailure,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
     let channels = config.channels.max(1) as usize;
+    let mut on_failure = Some(on_failure);
     let stream = device.build_input_stream::<T, _, _>(
         config,
         move |data: &[T], _| {
@@ -152,25 +165,35 @@ where
                 }
             }
         },
-        |e| crate::warn!("[recorder] read failed: {e}"),
+        move |e: cpal::Error| {
+            if is_harmless(e.kind()) {
+                crate::warn!("[recorder] {e}");
+            } else if let Some(on_failure) = on_failure.take() {
+                on_failure(e.to_string());
+            }
+        },
         None,
     )?;
     Ok(stream)
 }
 
-fn open(device: &cpal::Device, buffer: Arc<Mutex<Vec<f32>>>) -> Result<(cpal::Stream, u32)> {
+fn open(
+    device: &cpal::Device,
+    buffer: Arc<Mutex<Vec<f32>>>,
+    on_failure: OnFailure,
+) -> Result<(cpal::Stream, u32)> {
     let supported = device.default_input_config()?;
     let rate = supported.sample_rate();
     let config = supported.config();
     let stream = match supported.sample_format() {
-        SampleFormat::F32 => build_stream::<f32>(device, config, buffer)?,
-        SampleFormat::I16 => build_stream::<i16>(device, config, buffer)?,
-        SampleFormat::U16 => build_stream::<u16>(device, config, buffer)?,
-        SampleFormat::I32 => build_stream::<i32>(device, config, buffer)?,
-        SampleFormat::U32 => build_stream::<u32>(device, config, buffer)?,
-        SampleFormat::I8 => build_stream::<i8>(device, config, buffer)?,
-        SampleFormat::U8 => build_stream::<u8>(device, config, buffer)?,
-        SampleFormat::F64 => build_stream::<f64>(device, config, buffer)?,
+        SampleFormat::F32 => build_stream::<f32>(device, config, buffer, on_failure)?,
+        SampleFormat::I16 => build_stream::<i16>(device, config, buffer, on_failure)?,
+        SampleFormat::U16 => build_stream::<u16>(device, config, buffer, on_failure)?,
+        SampleFormat::I32 => build_stream::<i32>(device, config, buffer, on_failure)?,
+        SampleFormat::U32 => build_stream::<u32>(device, config, buffer, on_failure)?,
+        SampleFormat::I8 => build_stream::<i8>(device, config, buffer, on_failure)?,
+        SampleFormat::U8 => build_stream::<u8>(device, config, buffer, on_failure)?,
+        SampleFormat::F64 => build_stream::<f64>(device, config, buffer, on_failure)?,
         other => bail!("unsupported microphone sample format {other:?}"),
     };
     stream.play()?;
@@ -203,7 +226,8 @@ impl Recorder {
         self.active.is_some()
     }
 
-    pub fn start(&mut self) -> Result<()> {
+    /// `on_failure`: the microphone stopped working. What was captured so far is still there: `stop()`.
+    pub fn start(&mut self, on_failure: impl FnOnce(String) + Send + 'static) -> Result<()> {
         if self.active.is_some() {
             return Ok(());
         }
@@ -215,7 +239,8 @@ impl Recorder {
             move || -> Result<Captured> {
                 let buffer = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 30)));
                 let opened = resolve_device(&setting).and_then(|device| {
-                    open(&device, buffer.clone()).map(|(s, r)| (device.to_string(), s, r))
+                    open(&device, buffer.clone(), Box::new(on_failure))
+                        .map(|(s, r)| (device.to_string(), s, r))
                 });
                 let (name, stream, rate) = match opened {
                     Ok(v) => v,

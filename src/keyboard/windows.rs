@@ -1,5 +1,6 @@
 //! Windows: WH_KEYBOARD_LL hook on a dedicated thread, SendInput for injection.
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -9,8 +10,8 @@ use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW,
-    SendInput, VK_CONTROL, VK_LCONTROL,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VK_INSERT, VK_LCONTROL, VK_LSHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
@@ -18,7 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use super::{KeyEvent, Letter};
+use super::{Chord, KeyEvent, Letter};
 use crate::hotkey::{KeyCode, key_code, keys};
 
 /// dwExtraInfo of the keystrokes we inject, so the hook ignores them.
@@ -222,14 +223,35 @@ fn vk_to_code(vk: u32, extended: bool) -> KeyCode {
     }
 }
 
+/// `GetAsyncKeyState` of the key, None for keys without a virtual-key code we know.
+pub fn is_down(code: KeyCode) -> Option<bool> {
+    static VK: OnceLock<HashMap<KeyCode, u32>> = OnceLock::new();
+    let vk = *VK
+        .get_or_init(|| {
+            (1..0xFF)
+                // VK_SHIFT, VK_CONTROL and VK_MENU don't say which side
+                .filter(|vk| !(0x10..=0x12).contains(vk))
+                .flat_map(|vk| [true, false].map(|extended| (vk_to_code(vk, extended), vk)))
+                .collect()
+        })
+        .get(&code)?;
+    Some(unsafe { GetAsyncKeyState(vk as i32) } < 0)
+}
+
 fn key_input(vk: u16, up: bool) -> INPUT {
+    // Without the flag, Insert is the numpad's, which Shift and NumLock turn into something else.
+    let extended = if vk == VK_INSERT {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        0
+    };
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
                 wScan: unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                dwFlags: extended | if up { KEYEVENTF_KEYUP } else { 0 },
                 time: 0,
                 dwExtraInfo: INJECTED_MARKER,
             },
@@ -237,18 +259,22 @@ fn key_input(vk: u16, up: bool) -> INPUT {
     }
 }
 
-pub fn tap_ctrl(letter: Letter) -> anyhow::Result<()> {
+pub fn tap(letter: Letter, chord: Chord) -> anyhow::Result<()> {
     let vk = match letter {
         Letter::C => b'C' as u16,
         Letter::V => b'V' as u16,
     };
-    let _ = VK_CONTROL;
-    let inputs = [
-        key_input(VK_LCONTROL, false),
-        key_input(vk, false),
-        key_input(vk, true),
-        key_input(VK_LCONTROL, true),
-    ];
+    let keys: &[u16] = match (chord, letter) {
+        (Chord::Ctrl, _) => &[VK_LCONTROL, vk],
+        (Chord::CtrlShift, _) => &[VK_LCONTROL, VK_LSHIFT, vk],
+        (Chord::Insert, Letter::C) => &[VK_LCONTROL, VK_INSERT],
+        (Chord::Insert, Letter::V) => &[VK_LSHIFT, VK_INSERT],
+    };
+    let inputs: Vec<INPUT> = keys
+        .iter()
+        .map(|&vk| key_input(vk, false))
+        .chain(keys.iter().rev().map(|&vk| key_input(vk, true)))
+        .collect();
     let sent = unsafe {
         SendInput(
             inputs.len() as u32,
@@ -261,4 +287,28 @@ pub fn tap_ctrl(letter: Letter) -> anyhow::Result<()> {
         anyhow::bail!("SendInput sent {sent}/{} key events: {err}", inputs.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_modifier_can_be_probed() {
+        for code in [
+            keys::CTRL,
+            keys::CTRL_RIGHT,
+            keys::ALT,
+            keys::ALT_RIGHT,
+            keys::SHIFT,
+            keys::SHIFT_RIGHT,
+            keys::META,
+            keys::META_RIGHT,
+            named("F13"),
+            named("Space"),
+        ] {
+            assert!(is_down(code).is_some(), "{code:#x}");
+        }
+        assert_eq!(is_down(keys::UNKNOWN_BASE - 1), None);
+    }
 }

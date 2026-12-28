@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use tokio::time::sleep;
 
-use crate::clipboard;
+use crate::clipboard::{self, Snapshot};
 use crate::config::OutputConfig;
 use crate::history::Delivered;
 use crate::hotkey::PushToTalk;
-use crate::keyboard::{Letter, tap_ctrl};
+use crate::keyboard::{Letter, tap};
 
 pub type SharedHotkey = Arc<Mutex<PushToTalk>>;
 
@@ -31,66 +31,95 @@ async fn wait_until(predicate: impl Fn() -> bool, timeout: Duration) -> bool {
     true
 }
 
-/// Ctrl+`letter` into the focused app, or Ctrl+Shift+`letter` when it's a terminal.
+/// The clipboard, as used here (tests use a fake one).
+trait ClipboardAccess {
+    type Saved;
+    async fn read(&self) -> Result<String>;
+    async fn write(&self, text: &str) -> Result<()>;
+    async fn save(&self) -> Result<Self::Saved>;
+    async fn restore(&self, saved: Self::Saved) -> Result<()>;
+}
+
+struct SystemClipboard;
+
+impl ClipboardAccess for SystemClipboard {
+    type Saved = Snapshot;
+    async fn read(&self) -> Result<String> {
+        clipboard::read().await
+    }
+    async fn write(&self, text: &str) -> Result<()> {
+        clipboard::write(text).await
+    }
+    async fn save(&self) -> Result<Snapshot> {
+        clipboard::snapshot().await
+    }
+    async fn restore(&self, saved: Snapshot) -> Result<()> {
+        clipboard::restore(saved).await
+    }
+}
+
+/// Copy or paste in the focused app, with the shortcut it uses (terminals have their own).
 async fn inject(hotkey: &SharedHotkey, letter: Letter, terminal_apps: &[String]) -> Result<()> {
     hotkey.lock().unwrap().mark_injection(200);
     let extra = terminal_apps.to_vec();
-    tokio::task::spawn_blocking(move || {
-        let terminal = crate::focus::terminal_focused(&extra);
-        tap_ctrl(letter, terminal)
-    })
-    .await
-    .map_err(|e| anyhow!("key injection task failed: {e}"))?
+    tokio::task::spawn_blocking(move || tap(letter, crate::focus::chord(letter, &extra)))
+        .await
+        .map_err(|e| anyhow!("key injection task failed: {e}"))?
 }
 
 fn hotkey_released(hotkey: &SharedHotkey) -> impl Fn() -> bool + '_ {
     move || !hotkey.lock().unwrap().is_any_hotkey_key_down()
 }
 
+struct Delays {
+    /// Between writing the clipboard and sending the keys.
+    settle: Duration,
+    /// Between pasting and restoring the clipboard: the target app reads it asynchronously.
+    restore: Duration,
+    /// How often, and for how long, to look for the copied selection.
+    poll: Duration,
+    poll_timeout: Duration,
+}
+
+const DELAYS: Delays = Delays {
+    settle: Duration::from_millis(30),
+    restore: Duration::from_millis(300),
+    poll: Duration::from_millis(60),
+    poll_timeout: Duration::from_millis(700),
+};
+
 /// Copy the text to the clipboard and paste it into the focused app with a simulated Ctrl+V
-/// (Ctrl+Shift+V in a terminal).
+/// (Ctrl+Shift+V in most terminals).
 pub async fn deliver(text: &str, opts: &OutputConfig, hotkey: &SharedHotkey) -> Result<Delivered> {
     deliver_with(
         text,
         opts,
         hotkey,
         injection_disabled(),
-        clipboard::read,
-        clipboard::write,
+        &SystemClipboard,
         || inject(hotkey, Letter::V, &opts.terminal_apps),
-        Duration::from_millis(30),
-        Duration::from_millis(300),
+        &DELAYS,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn deliver_with<ReadF, ReadFut, WriteF, WriteFut, InjF, InjFut>(
+async fn deliver_with<C: ClipboardAccess, F: Future<Output = Result<()>>>(
     text: &str,
     opts: &OutputConfig,
     hotkey: &SharedHotkey,
     no_inject: bool,
-    mut read_cb: ReadF,
-    mut write_cb: WriteF,
-    inject_paste: InjF,
-    settle_delay: Duration,
-    restore_delay: Duration,
-) -> Result<Delivered>
-where
-    ReadF: FnMut() -> ReadFut,
-    ReadFut: Future<Output = Result<String>>,
-    WriteF: FnMut(String) -> WriteFut,
-    WriteFut: Future<Output = Result<()>>,
-    InjF: FnOnce() -> InjFut,
-    InjFut: Future<Output = Result<()>>,
-{
-    let previous = if opts.paste && opts.restore_clipboard {
-        read_cb().await.ok()
+    clipboard: &C,
+    inject_paste: impl FnOnce() -> F,
+    delays: &Delays,
+) -> Result<Delivered> {
+    let paste = opts.paste && !no_inject;
+    let previous = if paste && opts.restore_clipboard {
+        clipboard.save().await.ok()
     } else {
         None
     };
-    write_cb(text.to_string()).await?;
-    if !opts.paste || no_inject {
+    clipboard.write(text).await?;
+    if !paste {
         return Ok(Delivered::Clipboard);
     }
 
@@ -100,127 +129,91 @@ where
         return Ok(Delivered::Clipboard);
     }
 
-    if !settle_delay.is_zero() {
-        sleep(settle_delay).await; // let the clipboard settle
-    }
+    sleep(delays.settle).await;
     if let Err(e) = inject_paste().await {
         crate::warn!("[output] could not paste ({e}); text kept on the clipboard");
         return Ok(Delivered::Clipboard);
     }
 
     if let Some(previous) = previous {
-        if !restore_delay.is_zero() {
-            sleep(restore_delay).await; // the target app reads the clipboard asynchronously
+        sleep(delays.restore).await;
+        if let Err(e) = clipboard.restore(previous).await {
+            crate::warn!("[output] could not restore the clipboard: {e}");
         }
-        let _ = write_cb(previous).await;
     }
     Ok(Delivered::Pasted)
 }
 
-pub struct Selection {
-    /// The selected text, or None when nothing was selected (or the app didn't copy).
-    pub text: Option<String>,
-    /// Clipboard content before the capture, to put back if nothing gets pasted.
-    pub previous: Option<String>,
-}
-
-/// Copy the focused app's selection with a simulated Ctrl+C (Ctrl+Shift+C in a terminal), once the hotkey
-/// is released.
+/// Copy the focused app's selection with a simulated Ctrl+C (Ctrl+Shift+C in most terminals), once the
+/// hotkey is released. Returns None when nothing was selected (or the app didn't copy).
+///
 /// A marker is put on the clipboard first: if it's still there afterwards, nothing was selected.
+/// The clipboard gets its previous content back before this returns.
 pub async fn capture_selection(
     hotkey: &SharedHotkey,
     terminal_apps: &[String],
-) -> Result<Selection> {
+) -> Result<Option<String>> {
+    if injection_disabled() {
+        return Ok(None);
+    }
     capture_selection_with(
         hotkey,
-        injection_disabled(),
-        clipboard::read,
-        clipboard::write,
+        &SystemClipboard,
         || inject(hotkey, Letter::C, terminal_apps),
-        Duration::from_millis(30),
-        Duration::from_millis(60),
-        Duration::from_millis(700),
+        &DELAYS,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn capture_selection_with<ReadF, ReadFut, WriteF, WriteFut, InjF, InjFut>(
+async fn capture_selection_with<C: ClipboardAccess, F: Future<Output = Result<()>>>(
     hotkey: &SharedHotkey,
-    no_inject: bool,
-    mut read_cb: ReadF,
-    mut write_cb: WriteF,
-    inject_copy: InjF,
-    settle_delay: Duration,
-    poll_interval: Duration,
-    poll_timeout: Duration,
-) -> Result<Selection>
-where
-    ReadF: FnMut() -> ReadFut,
-    ReadFut: Future<Output = Result<String>>,
-    WriteF: FnMut(String) -> WriteFut,
-    WriteFut: Future<Output = Result<()>>,
-    InjF: FnOnce() -> InjFut,
-    InjFut: Future<Output = Result<()>>,
-{
-    let previous = read_cb().await.ok();
-    if no_inject {
-        return Ok(Selection {
-            text: None,
-            previous,
-        });
-    }
+    clipboard: &C,
+    inject_copy: impl FnOnce() -> F,
+    delays: &Delays,
+) -> Result<Option<String>> {
     if !wait_until(hotkey_released(hotkey), Duration::from_secs(5)).await {
-        return Ok(Selection {
-            text: None,
-            previous,
-        });
+        return Ok(None);
     }
+    let previous = clipboard.save().await.ok();
 
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or_default();
     let marker = format!("\u{2063}wisprcheap-selection-{millis}");
-    write_cb(marker.clone())
+    clipboard
+        .write(&marker)
         .await
         .map_err(|e| anyhow!("could not access the clipboard to capture the selection: {e}"))?;
-    if !settle_delay.is_zero() {
-        sleep(settle_delay).await;
-    }
-    if let Err(e) = inject_copy().await {
-        if let Some(p) = previous.as_deref() {
-            let _ = write_cb(p.to_string()).await;
-        }
-        return Err(anyhow!(
-            "could not send Copy to capture the selection: {e}"
-        ));
-    }
+    sleep(delays.settle).await;
 
-    let deadline = Instant::now() + poll_timeout;
-    while Instant::now() < deadline {
-        if !poll_interval.is_zero() {
-            sleep(poll_interval).await;
+    let result = match inject_copy().await {
+        Err(e) => Err(anyhow!("could not send Copy to capture the selection: {e}")),
+        Ok(()) => {
+            let deadline = Instant::now() + delays.poll_timeout;
+            loop {
+                sleep(delays.poll).await;
+                if let Ok(current) = clipboard.read().await
+                    && current != marker
+                {
+                    break Ok(Some(current).filter(|text| !text.is_empty()));
+                }
+                if Instant::now() >= deadline {
+                    break Ok(None);
+                }
+            }
         }
-        let current = read_cb().await.unwrap_or_else(|_| marker.clone());
-        if current != marker {
-            let text = (!current.is_empty()).then_some(current);
-            return Ok(Selection { text, previous });
-        }
+    };
+    let restored = match previous {
+        Some(previous) => clipboard.restore(previous).await,
+        // It couldn't be saved: at least don't leave the marker there.
+        None if !matches!(result, Ok(Some(_))) => clipboard.write("").await,
+        None => Ok(()),
+    };
+    if let Err(e) = restored {
+        crate::warn!("[output] could not restore the clipboard: {e}");
     }
-    if let Some(p) = previous.as_deref() {
-        let _ = write_cb(p.to_string()).await;
-    }
-    Ok(Selection {
-        text: None,
-        previous,
-    })
-}
-
-pub async fn restore_clipboard(previous: Option<&str>) {
-    if let Some(p) = previous {
-        let _ = clipboard::write(p).await;
-    }
+    result
 }
 
 #[cfg(test)]
@@ -228,64 +221,144 @@ mod tests {
     use super::*;
     use crate::config::HotkeyConfig;
 
+    const NO_DELAYS: Delays = Delays {
+        settle: Duration::ZERO,
+        restore: Duration::ZERO,
+        poll: Duration::ZERO,
+        poll_timeout: Duration::from_millis(50),
+    };
+
+    /// Holds text, or something that isn't text.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Content {
+        Text(String),
+        Image,
+    }
+
+    struct FakeClipboard {
+        content: Mutex<Content>,
+        busy: bool,
+    }
+
+    impl FakeClipboard {
+        fn new(content: Content) -> Self {
+            Self {
+                content: Mutex::new(content),
+                busy: false,
+            }
+        }
+        fn set(&self, text: &str) {
+            *self.content.lock().unwrap() = Content::Text(text.into());
+        }
+        fn content(&self) -> Content {
+            self.content.lock().unwrap().clone()
+        }
+    }
+
+    impl ClipboardAccess for FakeClipboard {
+        type Saved = Content;
+        async fn read(&self) -> Result<String> {
+            Ok(match self.content() {
+                Content::Text(text) => text,
+                Content::Image => String::new(),
+            })
+        }
+        async fn write(&self, text: &str) -> Result<()> {
+            if self.busy {
+                return Err(anyhow!("clipboard busy"));
+            }
+            self.set(text);
+            Ok(())
+        }
+        async fn save(&self) -> Result<Content> {
+            Ok(self.content())
+        }
+        async fn restore(&self, saved: Content) -> Result<()> {
+            *self.content.lock().unwrap() = saved;
+            Ok(())
+        }
+    }
+
     fn idle_hotkey() -> SharedHotkey {
-        Arc::new(Mutex::new(PushToTalk::new(&HotkeyConfig::default()).unwrap()))
+        Arc::new(Mutex::new(
+            PushToTalk::new(&HotkeyConfig::default()).unwrap(),
+        ))
+    }
+
+    fn restoring() -> OutputConfig {
+        OutputConfig {
+            paste: true,
+            restore_clipboard: true,
+            ..Default::default()
+        }
     }
 
     #[tokio::test]
     async fn capture_selection_aborts_when_marker_write_fails() {
-        let hk = idle_hotkey();
-        let injected = Arc::new(Mutex::new(false));
-        let injected_flag = injected.clone();
-        let result = capture_selection_with(
-            &hk,
-            false,
-            || async { Ok("secret-password-on-clipboard".to_string()) },
-            |_| async { Err(anyhow!("clipboard busy")) },
-            move || {
-                *injected_flag.lock().unwrap() = true;
-                async { Ok(()) }
-            },
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::from_millis(50),
-        )
-        .await;
+        let clip = FakeClipboard {
+            busy: true,
+            ..FakeClipboard::new(Content::Text("secret-password-on-clipboard".into()))
+        };
+        let mut injected = false;
+        let copy = || {
+            injected = true;
+            async { Ok(()) }
+        };
+        let result = capture_selection_with(&idle_hotkey(), &clip, copy, &NO_DELAYS).await;
         assert!(result.is_err());
-        assert!(!*injected.lock().unwrap());
+        assert!(!injected);
+    }
+
+    #[tokio::test]
+    async fn command_mode_gives_the_clipboard_back() {
+        let hk = idle_hotkey();
+        let clip = FakeClipboard::new(Content::Image);
+        let copy = || {
+            clip.set("selected text");
+            async { Ok(()) }
+        };
+        let selection = capture_selection_with(&hk, &clip, copy, &NO_DELAYS)
+            .await
+            .unwrap();
+        assert_eq!(selection.as_deref(), Some("selected text"));
+        assert_eq!(clip.content(), Content::Image);
+
+        let mut pasted = None;
+        let paste = || {
+            pasted = Some(clip.content());
+            async { Ok(()) }
+        };
+        let delivered =
+            deliver_with("result", &restoring(), &hk, false, &clip, paste, &NO_DELAYS).await;
+        assert_eq!(delivered.unwrap(), Delivered::Pasted);
+        assert_eq!(pasted, Some(Content::Text("result".into())));
+        assert_eq!(clip.content(), Content::Image);
+    }
+
+    #[tokio::test]
+    async fn nothing_selected_gives_the_clipboard_back() {
+        let clip = FakeClipboard::new(Content::Text("before".into()));
+        let selection =
+            capture_selection_with(&idle_hotkey(), &clip, || async { Ok(()) }, &NO_DELAYS).await;
+        assert_eq!(selection.unwrap(), None);
+        assert_eq!(clip.content(), Content::Text("before".into()));
     }
 
     #[tokio::test]
     async fn deliver_keeps_transcript_and_reports_clipboard_on_injection_failure() {
-        let hk = idle_hotkey();
-        let clip = Arc::new(Mutex::new("old-clipboard".to_string()));
-        let opts = OutputConfig {
-            paste: true,
-            restore_clipboard: true,
-            ..Default::default()
-        };
-        let r_clip = clip.clone();
-        let w_clip = clip.clone();
+        let clip = FakeClipboard::new(Content::Text("old-clipboard".into()));
         let delivered = deliver_with(
             "new transcript",
-            &opts,
-            &hk,
+            &restoring(),
+            &idle_hotkey(),
             false,
-            move || {
-                let val = r_clip.lock().unwrap().clone();
-                async move { Ok(val) }
-            },
-            move |s| {
-                *w_clip.lock().unwrap() = s;
-                async { Ok(()) }
-            },
+            &clip,
             || async { Err(anyhow!("SendInput blocked")) },
-            Duration::ZERO,
-            Duration::ZERO,
+            &NO_DELAYS,
         )
         .await
         .unwrap();
         assert_eq!(delivered, Delivered::Clipboard);
-        assert_eq!(*clip.lock().unwrap(), "new transcript");
+        assert_eq!(clip.content(), Content::Text("new transcript".into()));
     }
 }

@@ -83,6 +83,9 @@ pub struct MeResponse {
 pub struct Capabilities {
     #[serde(default)]
     pub sync_report: bool,
+    /// `GET /v1/report`, `GET /v1/history` and `POST /v1/history/known` are available.
+    #[serde(default)]
+    pub reports: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +240,87 @@ pub struct StatsResponse {
     /// Newest first.
     pub months: Vec<MonthStats>,
     pub devices: Vec<DeviceInfo>,
+}
+
+/// Longest list of ids accepted by `POST /v1/history/known`.
+pub const MAX_KNOWN_IDS: usize = 5_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReportTotals {
+    /// Every entry, whatever its status.
+    pub recordings: u64,
+    /// Successful dictations and commands.
+    pub dictations: u64,
+    pub commands: u64,
+    pub failed: u64,
+    /// Entries delivered without cleanup because the LLM call failed.
+    pub fallbacks: u64,
+    pub words: u64,
+    pub audio_minutes: f64,
+    pub stt_usd: f64,
+    pub llm_usd: f64,
+    pub total_usd: f64,
+    pub unknown_price: u64,
+}
+
+/// One day, month or model of a report.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReportRow {
+    /// `YYYY-MM-DD`, `YYYY-MM`, or a model name.
+    pub label: String,
+    pub count: u64,
+    pub words: u64,
+    pub usd: f64,
+}
+
+/// `GET /v1/report`: everything computed by the server for a period, without any text.
+/// Costs are the devices' own estimates (they know the user's price overrides), else the server's.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReportResponse {
+    pub totals: ReportTotals,
+    /// Processing time (speech-to-text + LLM) of successful entries: `[milliseconds, entries]`, rounded
+    /// down to 10 ms, ascending. A histogram, so a client can add entries that aren't uploaded yet.
+    pub latency: Vec<(u64, u64)>,
+    /// Days with entries among the last 30, newest first.
+    pub daily: Vec<ReportRow>,
+    /// Months with entries, newest first.
+    pub months: Vec<ReportRow>,
+    pub models: Vec<ReportRow>,
+    /// Every device of the account, revoked ones included.
+    pub devices: Vec<DeviceInfo>,
+}
+
+/// Position after the last entry of a history page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryCursor {
+    pub before: i64,
+    pub before_id: String,
+}
+
+/// `GET /v1/history`: encrypted entries, newest first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HistoryPage {
+    pub entries: Vec<Change>,
+    /// Pass it back to get older entries; absent on the last page.
+    pub next: Option<HistoryCursor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownRequest {
+    pub ids: Vec<String>,
+}
+
+/// The requested ids the server has, or had before they were deleted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownResponse {
+    pub known: Vec<String>,
 }
 
 #[cfg(test)]

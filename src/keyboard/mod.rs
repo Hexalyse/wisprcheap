@@ -17,6 +17,17 @@ pub enum Letter {
     V,
 }
 
+/// The keys used for copy and paste, depending on the application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chord {
+    /// Ctrl+C / Ctrl+V.
+    Ctrl,
+    /// Ctrl+Shift+C / Ctrl+Shift+V (terminals).
+    CtrlShift,
+    /// Ctrl+Insert / Shift+Insert (older Windows consoles).
+    Insert,
+}
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -52,16 +63,28 @@ impl Hook {
     }
 }
 
-/// Press and release Ctrl+`letter` in the focused application, or Ctrl+Shift+`letter` (terminals).
-pub fn tap_ctrl(letter: Letter, shift: bool) -> anyhow::Result<()> {
+/// Send the keys that copy (C) or paste (V) to the focused application.
+pub fn tap(letter: Letter, chord: Chord) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        imp::tap_ctrl(letter, shift)
+        imp::tap_ctrl(letter, chord != Chord::Ctrl)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = shift; // Windows terminals paste with Ctrl+V
-        imp::tap_ctrl(letter)
+        imp::tap(letter, chord)
+    }
+}
+
+/// Whether the key is physically held right now; None when it can't be known (Linux).
+pub fn is_down(code: KeyCode) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        imp::is_down(code)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = code;
+        None
     }
 }
 

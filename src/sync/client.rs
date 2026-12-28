@@ -1,13 +1,15 @@
 //! HTTP client of the sync API (`/v1`, see `sync/SPEC.md` section 7).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use wisprcheap_sync::protocol::{
-    Change, ChangesResponse, ErrorBody, MeResponse, PairRequest, PairResponse, PushRequest, PushResponse,
-    PutKeyringRequest, PutKeyringResponse, RenameDeviceRequest, StatsResponse, SyncReportRequest,
+    Change, ChangesResponse, ErrorBody, HistoryPage, KnownRequest, KnownResponse, MAX_KNOWN_IDS,
+    MeResponse, PairRequest, PairResponse, PushRequest, PushResponse, PutKeyringRequest,
+    PutKeyringResponse, RenameDeviceRequest, ReportResponse, StatsResponse, SyncReportRequest,
 };
 
 // The protocol caps pull pages at 1 MiB. Leave room for compatible extensions, but bound untrusted servers.
@@ -20,7 +22,11 @@ pub enum ApiError {
     /// The server couldn't be reached.
     Network(String),
     /// The server answered with an error.
-    Status { status: u16, code: String, message: String },
+    Status {
+        status: u16,
+        code: String,
+        message: String,
+    },
 }
 
 impl ApiError {
@@ -37,7 +43,11 @@ impl fmt::Display for ApiError {
         match self {
             ApiError::Unauthorized => write!(f, "this device was disconnected from the server"),
             ApiError::Network(e) => write!(f, "can't reach the server: {e}"),
-            ApiError::Status { status, code, message } => {
+            ApiError::Status {
+                status,
+                code,
+                message,
+            } => {
                 if message.is_empty() {
                     write!(f, "server error {status} ({code})")
                 } else {
@@ -56,8 +66,11 @@ pub fn normalize_server(url: &str) -> Result<String, String> {
     if t.is_empty() {
         return Err("the server URL is empty".into());
     }
-    let full =
-        if t.starts_with("https://") || t.starts_with("http://") { t.to_string() } else { format!("https://{t}") };
+    let full = if t.starts_with("https://") || t.starts_with("http://") {
+        t.to_string()
+    } else {
+        format!("https://{t}")
+    };
     if full.contains(char::is_whitespace) {
         return Err(format!("invalid server URL: {url}"));
     }
@@ -86,11 +99,17 @@ pub struct Client {
 
 impl Client {
     pub fn new(server: &str, token: &str) -> Self {
-        Self { http: http_client(), base: server.trim_end_matches('/').to_string(), token: token.trim().to_string() }
+        Self {
+            http: http_client(),
+            base: server.trim_end_matches('/').to_string(),
+            token: token.trim().to_string(),
+        }
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        self.http.request(method, format!("{}{path}", self.base)).bearer_auth(&self.token)
+        self.http
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
     }
 
     pub async fn me(&self) -> Result<MeResponse, ApiError> {
@@ -109,7 +128,12 @@ impl Client {
         send(r).await
     }
 
-    pub async fn pull(&self, since: i64, limit: usize, exclude_history: bool) -> Result<ChangesResponse, ApiError> {
+    pub async fn pull(
+        &self,
+        since: i64,
+        limit: usize,
+        exclude_history: bool,
+    ) -> Result<ChangesResponse, ApiError> {
         let mut path = format!("/v1/changes?since={since}&limit={limit}");
         if exclude_history {
             path.push_str("&exclude=history");
@@ -118,15 +142,22 @@ impl Client {
     }
 
     pub async fn push(&self, changes: &[Change]) -> Result<PushResponse, ApiError> {
-        let body = PushRequest { changes: changes.to_vec() };
-        let response: PushResponse = send(self.request(Method::POST, "/v1/changes").json(&body)).await?;
+        let body = PushRequest {
+            changes: changes.to_vec(),
+        };
+        let response: PushResponse =
+            send(self.request(Method::POST, "/v1/changes").json(&body)).await?;
         if response.results.len() != changes.len()
-            || changes.iter().zip(&response.results).any(|(c, r)| c.kind != r.kind || c.id != r.id)
+            || changes
+                .iter()
+                .zip(&response.results)
+                .any(|(c, r)| c.kind != r.kind || c.id != r.id)
         {
             return Err(ApiError::Status {
                 status: 200,
                 code: "bad_response".into(),
-                message: "the server returned an incomplete or mismatched upload acknowledgement".into(),
+                message: "the server returned an incomplete or mismatched upload acknowledgement"
+                    .into(),
             });
         }
         Ok(response)
@@ -136,9 +167,36 @@ impl Client {
         send_empty(self.request(Method::POST, "/v1/sync-complete").json(report)).await
     }
 
-    pub async fn stats(&self, from: &str, to: &str, offset: i64) -> Result<StatsResponse, ApiError> {
+    pub async fn stats(
+        &self,
+        from: &str,
+        to: &str,
+        offset: i64,
+    ) -> Result<StatsResponse, ApiError> {
         let path = format!("/v1/stats?from={from}&to={to}&offset={offset}");
         send(self.request(Method::GET, &path)).await
+    }
+
+    /// Totals of a period, computed by the server (`capabilities.reports`).
+    pub async fn report(&self, params: &[(&str, String)]) -> Result<ReportResponse, ApiError> {
+        send(self.request(Method::GET, &with_params("/v1/report", params))).await
+    }
+
+    /// Encrypted history, newest first (`capabilities.reports`).
+    pub async fn history(&self, params: &[(&str, String)]) -> Result<HistoryPage, ApiError> {
+        send(self.request(Method::GET, &with_params("/v1/history", params))).await
+    }
+
+    /// Which of these history ids the server has (`capabilities.reports`).
+    pub async fn known(&self, ids: &[String]) -> Result<HashSet<String>, ApiError> {
+        let mut known = HashSet::new();
+        for ids in ids.chunks(MAX_KNOWN_IDS) {
+            let body = KnownRequest { ids: ids.to_vec() };
+            let res: KnownResponse =
+                send(self.request(Method::POST, "/v1/history/known").json(&body)).await?;
+            known.extend(res.known);
+        }
+        Ok(known)
     }
 
     pub async fn rename(&self, name: &str) -> Result<(), ApiError> {
@@ -149,6 +207,12 @@ impl Client {
     pub async fn unpair(&self) -> Result<(), ApiError> {
         send_empty(self.request(Method::DELETE, "/v1/device")).await
     }
+}
+
+fn with_params(path: &str, params: &[(&str, String)]) -> String {
+    let mut url = reqwest::Url::parse("http://server").expect("valid URL");
+    url.query_pairs_mut().extend_pairs(params);
+    format!("{path}?{}", url.query().unwrap_or_default())
 }
 
 fn http_client() -> reqwest::Client {
@@ -169,7 +233,10 @@ pub async fn pair(server: &str, req: &PairRequest) -> Result<PairResponse, ApiEr
 }
 
 async fn response(r: RequestBuilder) -> Result<reqwest::Response, ApiError> {
-    let res = r.send().await.map_err(|e| ApiError::Network(describe(&e)))?;
+    let res = r
+        .send()
+        .await
+        .map_err(|e| ApiError::Network(describe(&e)))?;
     let status = res.status();
     if status == StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthorized);
@@ -180,7 +247,10 @@ async fn response(r: RequestBuilder) -> Result<reqwest::Response, ApiError> {
         let body: Option<ErrorBody> = serde_json::from_str(&text).ok();
         return Err(ApiError::Status {
             status: status.as_u16(),
-            code: body.as_ref().map(|b| b.error.clone()).unwrap_or_else(|| "error".into()),
+            code: body
+                .as_ref()
+                .map(|b| b.error.clone())
+                .unwrap_or_else(|| "error".into()),
             message: body.map(|b| b.message).unwrap_or_else(|| {
                 let t: String = text.chars().take(200).collect();
                 t.trim().to_string()
@@ -197,7 +267,9 @@ async fn send<T: DeserializeOwned>(r: RequestBuilder) -> Result<T, ApiError> {
     serde_json::from_slice(&bytes).map_err(|e| ApiError::Status {
         status,
         code: "bad_response".into(),
-        message: format!("unexpected answer from the server ({e}); is this a wisprcheap sync server?"),
+        message: format!(
+            "unexpected answer from the server ({e}); is this a wisprcheap sync server?"
+        ),
     })
 }
 
@@ -207,15 +279,24 @@ async fn bounded_body(mut res: reqwest::Response) -> Result<Vec<u8>, ApiError> {
         code: "response_too_large".into(),
         message: "the sync server response exceeds 2 MiB".into(),
     };
-    if res.content_length().is_some_and(|n| n > MAX_RESPONSE_BYTES as u64) {
+    if res
+        .content_length()
+        .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+    {
         return Err(too_large());
     }
     let status = res.status().as_u16();
     let mut bytes = Vec::new();
-    while let Some(chunk) = res.chunk().await.map_err(|e| ApiError::Network(describe(&e)))? {
+    while let Some(chunk) = res
+        .chunk()
+        .await
+        .map_err(|e| ApiError::Network(describe(&e)))?
+    {
         if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
             return Err(ApiError::Status {
-                status, code: "response_too_large".into(), message: "the sync server response exceeds 2 MiB".into(),
+                status,
+                code: "response_too_large".into(),
+                message: "the sync server response exceeds 2 MiB".into(),
             });
         }
         bytes.extend_from_slice(&chunk);

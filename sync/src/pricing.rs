@@ -57,20 +57,13 @@ mod tests {
 
     #[test]
     fn scribe_surcharge_and_minimum() {
-        let close =
-            |a: Option<f64>, e: f64| assert!((a.unwrap() - e).abs() < 1e-12, "{a:?} != {e}");
+        let close = |a: Option<f64>, e: f64| assert!((a.unwrap() - e).abs() < 1e-12, "{a:?} != {e}");
         close(transcription_cost("scribe_v3", 60.0, 0), 0.20 / 60.0);
         close(transcription_cost("scribe_v3", 60.0, 5), 0.25 / 60.0);
-        close(
-            transcription_cost("scribe_v3", 5.0, 101),
-            (20.0 / 60.0) * (0.25 / 60.0),
-        );
+        close(transcription_cost("scribe_v3", 5.0, 101), (20.0 / 60.0) * (0.25 / 60.0));
         close(transcription_cost("scribe_v2", 60.0, 0), 0.22 / 60.0);
         close(transcription_cost("scribe_v2", 60.0, 5), 0.27 / 60.0);
-        close(
-            transcription_cost("scribe_v2", 5.0, 101),
-            (20.0 / 60.0) * (0.27 / 60.0),
-        );
+        close(transcription_cost("scribe_v2", 5.0, 101), (20.0 / 60.0) * (0.27 / 60.0));
         assert_eq!(llm_cost("unknown-model", 100, 100), None);
     }
 }

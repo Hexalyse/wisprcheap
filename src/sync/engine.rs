@@ -10,7 +10,9 @@ use serde_json::Value;
 use wisprcheap_sync::crypto::DataKey;
 use wisprcheap_sync::hlc::{Clock, Hlc};
 use wisprcheap_sync::profile::{KIND_DICT, KIND_HISTORY, KIND_PAIR, KIND_PRICE, KIND_SECRET};
-use wisprcheap_sync::protocol::{Change, MonthStats, PushStatus, SyncReportRequest, push_batch_len};
+use wisprcheap_sync::protocol::{
+    Change, MonthStats, PushStatus, SyncReportRequest, push_batch_len,
+};
 use wisprcheap_sync::stats::HistoryStats;
 
 use crate::config::{ConfigArgs, LoadedConfig, SyncHistoryMode, load_config_lenient};
@@ -50,9 +52,15 @@ impl fmt::Display for SyncError {
         match self {
             SyncError::Disabled => write!(f, "sync is not set up (see `wisprcheap sync pair`)"),
             SyncError::Unauthorized => {
-                write!(f, "this device was disconnected from the server; pair it again with `wisprcheap sync pair`")
+                write!(
+                    f,
+                    "this device was disconnected from the server; pair it again with `wisprcheap sync pair`"
+                )
             }
-            SyncError::NeedsKey(m) | SyncError::Network(m) | SyncError::Server(m) | SyncError::Local(m) => {
+            SyncError::NeedsKey(m)
+            | SyncError::Network(m)
+            | SyncError::Server(m)
+            | SyncError::Local(m) => {
                 write!(f, "{m}")
             }
         }
@@ -112,12 +120,19 @@ impl SyncOutcome {
             parts.push(format!("uploaded {} history entr(ies)", self.uploaded));
         }
         if self.downloaded > 0 {
-            parts.push(format!("added {} history entr(ies) from other devices", self.downloaded));
+            parts.push(format!(
+                "added {} history entr(ies) from other devices",
+                self.downloaded
+            ));
         }
         if self.pending > 0 {
             parts.push(format!("{} change(s) waiting to sync", self.pending));
         }
-        if parts.is_empty() { "up to date".into() } else { parts.join(", ") }
+        if parts.is_empty() {
+            "up to date".into()
+        } else {
+            parts.join(", ")
+        }
     }
 }
 
@@ -135,11 +150,19 @@ fn kind_label(kind: &str, n: usize) -> String {
 
 /// "12 settings updated from the server, 3 dictionary terms uploaded" (first sync summary).
 pub fn describe_counts(counts: &BTreeMap<String, usize>) -> String {
-    counts.iter().filter(|(_, n)| **n > 0).map(|(k, n)| kind_label(k, *n)).collect::<Vec<_>>().join(", ")
+    counts
+        .iter()
+        .filter(|(_, n)| **n > 0)
+        .map(|(k, n)| kind_label(k, *n))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn hlc_ge(a: &str, b: &str) -> bool {
@@ -156,7 +179,11 @@ fn value_hash(dk: &DataKey, v: &Value) -> String {
 
 /// Id of a history entry written before sync (SPEC.md section 6).
 pub fn legacy_entry_id(device: &str, ts: &str) -> String {
-    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, format!("wisprcheap:{device}:{ts}").as_bytes()).to_string()
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("wisprcheap:{device}:{ts}").as_bytes(),
+    )
+    .to_string()
 }
 
 fn is_set_kind(kind: &str) -> bool {
@@ -164,7 +191,8 @@ fn is_set_kind(kind: &str) -> bool {
 }
 
 fn parse_server_ms(server_time: &str) -> Option<u64> {
-    crate::history::parse_timestamp(server_time).and_then(|t| u64::try_from(t.as_millisecond()).ok())
+    crate::history::parse_timestamp(server_time)
+        .and_then(|t| u64::try_from(t.as_millisecond()).ok())
 }
 
 fn max_valid_hlc(st: &SyncState, max_ms: u64) -> Option<Hlc> {
@@ -194,7 +222,11 @@ fn diff_local(
             continue;
         }
         let hash = value_hash(dk, &rec.value);
-        if st.snapshot.get(key).is_some_and(|s| !s.deleted && s.hash == hash) {
+        if st
+            .snapshot
+            .get(key)
+            .is_some_and(|s| !s.deleted && s.hash == hash)
+        {
             continue;
         }
         let hlc = clock.now(wall_ms()).to_string();
@@ -209,7 +241,14 @@ fn diff_local(
             device: None,
             stats: None,
         });
-        st.snapshot.insert(key.clone(), Snap { hlc, hash, deleted: false });
+        st.snapshot.insert(
+            key.clone(),
+            Snap {
+                hlc,
+                hash,
+                deleted: false,
+            },
+        );
         queued += 1;
     }
     let gone: Vec<String> = st
@@ -238,7 +277,14 @@ fn diff_local(
             device: None,
             stats: None,
         });
-        st.snapshot.insert(key.clone(), Snap { hlc, hash: String::new(), deleted: true });
+        st.snapshot.insert(
+            key.clone(),
+            Snap {
+                hlc,
+                hash: String::new(),
+                deleted: true,
+            },
+        );
         queued += 1;
     }
     queued
@@ -258,7 +304,9 @@ pub async fn sync_once_with_clock(
     ctx: &SyncContext,
     wall_ms: &(dyn Fn() -> u64 + Send + Sync),
 ) -> Result<SyncOutcome, SyncError> {
-    let _lock = StateLock::acquire(&ctx.state_dir).await.map_err(local_err)?;
+    let _lock = StateLock::acquire(&ctx.state_dir)
+        .await
+        .map_err(local_err)?;
     let loaded = load(&ctx.config_args)?;
     let sc = loaded.config.sync.clone();
     if !sc.enabled() {
@@ -267,12 +315,16 @@ pub async fn sync_once_with_clock(
     let server = normalize_server(&sc.server).map_err(SyncError::Local)?;
     let dk = DataKey::import(&sc.key).map_err(|_| {
         SyncError::NeedsKey(
-            "this device doesn't have the encryption key (sync.key); run `wisprcheap sync unlock`".into(),
+            "this device doesn't have the encryption key (sync.key); run `wisprcheap sync unlock`"
+                .into(),
         )
     })?;
     let mut st = SyncState::load(&ctx.state_dir);
     if st.server != server {
-        st = SyncState { server: server.clone(), ..Default::default() };
+        st = SyncState {
+            server: server.clone(),
+            ..Default::default()
+        };
     }
     if st.key_id != dk.key_id() {
         st.reset_data();
@@ -282,7 +334,11 @@ pub async fn sync_once_with_clock(
         ctx,
         client: Client::new(&server, &sc.token),
         dk,
-        clock: Clock::new(if st.device_id.is_empty() { "dev_unknown".to_string() } else { st.device_id.clone() }),
+        clock: Clock::new(if st.device_id.is_empty() {
+            "dev_unknown".to_string()
+        } else {
+            st.device_id.clone()
+        }),
         wall_ms,
         server_ms: None,
         max_remote_hlc: None,
@@ -340,8 +396,12 @@ impl Run<'_> {
         let sc = loaded.config.sync.clone();
         // 0. Local edits since the last sync, before any network call (so an edit made offline gets
         //    an HLC close to when it was made).
-        let pending_keys =
-            |st: &SyncState| -> HashSet<String> { st.pending.iter().map(|c| record_key(&c.kind, &c.id)).collect() };
+        let pending_keys = |st: &SyncState| -> HashSet<String> {
+            st.pending
+                .iter()
+                .map(|c| record_key(&c.kind, &c.id))
+                .collect()
+        };
         if st.initialized && !st.device_id.is_empty() {
             let skip = pending_keys(st);
             diff_local(&loaded, &self.dk, st, &mut self.clock, self.wall_ms, &skip);
@@ -353,7 +413,11 @@ impl Run<'_> {
         if st.device_id != me.device.id || st.user_id != me.user.id {
             // Paired again (or another account): start over.
             let (server, key_id) = (st.server.clone(), st.key_id.clone());
-            *st = SyncState { server, key_id, ..Default::default() };
+            *st = SyncState {
+                server,
+                key_id,
+                ..Default::default()
+            };
             st.device_id = me.device.id.clone();
             st.user_id = me.user.id.clone();
             self.clock = Clock::new(me.device.id.clone());
@@ -392,7 +456,8 @@ impl Run<'_> {
             }
             Some(k) if k.key_id != self.dk.key_id() => {
                 return Err(SyncError::NeedsKey(
-                    "the sync passphrase was reset on another device; run `wisprcheap sync unlock`".into(),
+                    "the sync passphrase was reset on another device; run `wisprcheap sync unlock`"
+                        .into(),
                 ));
             }
             _ => {}
@@ -420,14 +485,19 @@ impl Run<'_> {
                     self.observe_remote(&h);
                 }
                 if c.kind == KIND_HISTORY {
-                    if download && !c.deleted && c.device.as_deref() != Some(st.device_id.as_str()) {
+                    if download && !c.deleted && c.device.as_deref() != Some(st.device_id.as_str())
+                    {
                         st.history_inbox.push(c);
                     }
                     continue;
                 }
                 self.out.pulled += 1;
                 let key = record_key(&c.kind, &c.id);
-                if st.snapshot.get(&key).is_some_and(|s| hlc_ge(&s.hlc, &c.hlc)) {
+                if st
+                    .snapshot
+                    .get(&key)
+                    .is_some_and(|s| hlc_ge(&s.hlc, &c.hlc))
+                {
                     continue; // already applied (or our own change)
                 }
                 incoming.insert(key, c);
@@ -438,7 +508,8 @@ impl Run<'_> {
             st.pending = incoming.values().cloned().collect();
             st.save(&self.ctx.state_dir).map_err(local_err)?;
             if download {
-                let (added, remaining) = self.download_history(st, &history_file, &st.history_inbox)?;
+                let (added, remaining) =
+                    self.download_history(st, &history_file, &st.history_inbox)?;
                 self.out.downloaded += added;
                 st.history_inbox = remaining;
                 st.save(&self.ctx.state_dir).map_err(local_err)?;
@@ -448,13 +519,19 @@ impl Run<'_> {
             }
         }
         // A queued local change and a remote one on the same record: the newer wins.
-        incoming.retain(|key, c| match st.outbox.iter().position(|o| &record_key(&o.kind, &o.id) == key) {
-            Some(i) if hlc_ge(&st.outbox[i].hlc, &c.hlc) => false,
-            Some(i) => {
-                st.outbox.remove(i);
-                true
+        incoming.retain(|key, c| {
+            match st
+                .outbox
+                .iter()
+                .position(|o| &record_key(&o.kind, &o.id) == key)
+            {
+                Some(i) if hlc_ge(&st.outbox[i].hlc, &c.hlc) => false,
+                Some(i) => {
+                    st.outbox.remove(i);
+                    true
+                }
+                None => true,
             }
-            None => true,
         });
 
         // 2-4. Decrypt, merge (first sync) and write back.
@@ -500,7 +577,8 @@ impl Run<'_> {
             let batch: Vec<Change> = candidates.into_iter().take(count).collect();
             let resp = self.client.push(&batch).await?;
             for (sent, r) in batch.iter().zip(resp.results) {
-                st.outbox.retain(|o| !(o.kind == sent.kind && o.id == sent.id && o.hlc == sent.hlc));
+                st.outbox
+                    .retain(|o| !(o.kind == sent.kind && o.id == sent.id && o.hlc == sent.hlc));
                 match r.status {
                     PushStatus::Applied | PushStatus::Exists => {
                         *self.out.pushed.entry(sent.kind.clone()).or_default() += 1;
@@ -518,8 +596,20 @@ impl Run<'_> {
                         let error = r.error.unwrap_or_default();
                         let key = record_key(&sent.kind, &sent.id);
                         if error == "clock_skew" {
-                            // Retry once the clock is right.
-                            st.snapshot.remove(&key);
+                            // Forget what was sent, so the next sync finds the change again. For a
+                            // deletion, that takes a record of what's missing.
+                            if sent.deleted {
+                                st.snapshot.insert(
+                                    key,
+                                    Snap {
+                                        hlc: String::new(),
+                                        hash: String::new(),
+                                        deleted: false,
+                                    },
+                                );
+                            } else {
+                                st.snapshot.remove(&key);
+                            }
                             clock_skew_pending += 1;
                             self.warn("the server refused a change because this computer's clock is ahead; check the date and time".into());
                         } else {
@@ -561,7 +651,8 @@ impl Run<'_> {
         }
 
         st.initialized = true;
-        self.out.pending = st.pending.len() + st.history_inbox.len() + st.outbox.len() + clock_skew_pending;
+        self.out.pending =
+            st.pending.len() + st.history_inbox.len() + st.outbox.len() + clock_skew_pending;
         if self.out.pending == 0 {
             st.last_sync = Some(crate::history::iso_timestamp(jiff::Timestamp::now()));
         }
@@ -641,7 +732,11 @@ impl Run<'_> {
         }
         let list: Vec<Incoming> = decoded
             .iter()
-            .map(|(c, v)| Incoming { kind: c.kind.clone(), id: c.id.clone(), value: v.clone() })
+            .map(|(c, v)| Incoming {
+                kind: c.kind.clone(),
+                id: c.id.clone(),
+                value: v.clone(),
+            })
             .collect();
         let mut failed: HashSet<String> = HashSet::new();
         let mut files_changed = false;
@@ -674,7 +769,10 @@ impl Run<'_> {
                 key,
                 Snap {
                     hlc: c.hlc.clone(),
-                    hash: v.as_ref().map(|v| value_hash(&self.dk, v)).unwrap_or_default(),
+                    hash: v
+                        .as_ref()
+                        .map(|v| value_hash(&self.dk, v))
+                        .unwrap_or_default(),
                     deleted: v.is_none(),
                 },
             );
@@ -707,7 +805,9 @@ impl Run<'_> {
             self.warn(format!("history entry {ts} not uploaded: {e}"));
             return None;
         }
-        let payload = self.dk.encrypt_record(&st.user_id, KIND_HISTORY, &id, &entry);
+        let payload = self
+            .dk
+            .encrypt_record(&st.user_id, KIND_HISTORY, &id, &entry);
         if payload.len() > MAX_PAYLOAD {
             self.warn(format!("history entry {ts} is too large to upload"));
             return None;
@@ -754,7 +854,11 @@ impl Run<'_> {
 
     /// Uploads the entries appended to `history.jsonl` since the last sync.
     /// Returns `(uploaded, retryable_pending)`.
-    async fn upload_history(&mut self, st: &mut SyncState, file: &Path) -> Result<(usize, usize), SyncError> {
+    async fn upload_history(
+        &mut self,
+        st: &mut SyncState,
+        file: &Path,
+    ) -> Result<(usize, usize), SyncError> {
         let name = file.to_string_lossy().into_owned();
         if st.history_file != name {
             st.history_file = name;
@@ -773,7 +877,11 @@ impl Run<'_> {
         }
         let start = st.history_offset as usize;
         let rest = &bytes[start..];
-        let complete = rest.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0);
+        let complete = rest
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
         let mut uploaded = 0;
         let mut batch: Vec<Change> = Vec::new();
         let mut batch_bytes = 0;
@@ -785,7 +893,9 @@ impl Run<'_> {
             }
             if let Some(change) = self.history_change(st, line) {
                 let change_bytes = serde_json::to_vec(&change).map_err(local_err)?.len() + 1;
-                if !batch.is_empty() && batch_bytes + change_bytes > wisprcheap_sync::protocol::TARGET_PUSH_BYTES {
+                if !batch.is_empty()
+                    && batch_bytes + change_bytes > wisprcheap_sync::protocol::TARGET_PUSH_BYTES
+                {
                     let (n, retryable) = self.push_history(&batch).await?;
                     uploaded += n;
                     if retryable > 0 {
@@ -852,7 +962,10 @@ impl Run<'_> {
             let Some(payload) = &c.payload else {
                 continue;
             };
-            let mut entry = match self.dk.decrypt_record(&st.user_id, KIND_HISTORY, &c.id, payload) {
+            let mut entry = match self
+                .dk
+                .decrypt_record(&st.user_id, KIND_HISTORY, &c.id, payload)
+            {
                 Ok(v) => v,
                 Err(e) => {
                     self.warn(format!("can't decrypt history entry {}: {e}", c.id));
@@ -863,7 +976,8 @@ impl Run<'_> {
             if let Some(obj) = entry.as_object_mut() {
                 obj.insert("id".into(), Value::String(c.id.clone()));
                 if let Some(d) = &c.device {
-                    obj.entry("device").or_insert_with(|| Value::String(d.clone()));
+                    obj.entry("device")
+                        .or_insert_with(|| Value::String(d.clone()));
                 }
                 obj.remove("audioFile");
             }
@@ -885,7 +999,10 @@ impl Run<'_> {
         })();
         match result {
             Ok(()) => Ok((added, remaining)),
-            Err(e) => Err(local_err(format!("can't add history entries to {}: {e}", file.display()))),
+            Err(e) => Err(local_err(format!(
+                "can't add history entries to {}: {e}",
+                file.display()
+            ))),
         }
     }
 }

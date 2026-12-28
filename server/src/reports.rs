@@ -3,9 +3,10 @@ use anyhow::{Result, bail};
 use jiff::civil::{Date, Time};
 use jiff::tz::{AmbiguousOffset, TimeZone};
 use jiff::{SignedDuration, Timestamp, ToSpan};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
-use wisprcheap_sync::protocol::{DeviceMonth, MonthStats};
+use wisprcheap_sync::protocol::{Change, DeviceMonth, HistoryCursor, HistoryPage, MAX_PULL_BYTES, MonthStats};
+use wisprcheap_sync::protocol::{ReportResponse, ReportRow, ReportTotals};
 
 use crate::stats::Row;
 
@@ -330,6 +331,164 @@ pub fn history(conn: &Connection, user: &str, f: &Filter, limit: i64) -> Result<
         out.push(Row { entry_id, device_id, stats, cost_total, cost_stt, cost_llm });
     }
     Ok(out)
+}
+
+fn report_totals(conn: &Connection, user: &str, f: &Filter) -> Result<ReportTotals> {
+    let q = &f.query;
+    let sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM(status='ok' AND mode!='command'),0), COALESCE(SUM(status='ok' AND mode='command'),0), \
+        COALESCE(SUM(status='failed'),0), COALESCE(SUM(fallback),0), COALESCE(SUM(CASE WHEN status='ok' THEN words END),0), \
+        COALESCE(SUM(duration_sec)/60,0), COALESCE(SUM(est_stt),0), COALESCE(SUM(est_llm),0), COALESCE(SUM(est_total),0), \
+        COALESCE(SUM(status='ok' AND (est_stt IS NULL OR (llm_model IS NOT NULL AND NOT fallback AND est_llm IS NULL))),0) \
+        FROM history_stats WHERE {PREDICATE}"
+    );
+    let count = |r: &rusqlite::Row<'_>, i: usize| r.get::<_, i64>(i).map(|v| v.max(0) as u64);
+    Ok(conn.query_row(&sql, params![user, f.start, f.end, q.device, q.provider, q.model, q.status], |r| {
+        Ok(ReportTotals {
+            recordings: count(r, 0)?,
+            dictations: count(r, 1)?,
+            commands: count(r, 2)?,
+            failed: count(r, 3)?,
+            fallbacks: count(r, 4)?,
+            words: count(r, 5)?,
+            audio_minutes: r.get(6)?,
+            stt_usd: r.get(7)?,
+            llm_usd: r.get(8)?,
+            total_usd: r.get(9)?,
+            unknown_price: count(r, 10)?,
+        })
+    })?)
+}
+
+/// Totals of each local day (or month) that has entries, newest first. Empty ones cost nothing: each step
+/// jumps to the newest entry that's left.
+fn report_buckets(conn: &Connection, user: &str, f: &Filter, zone: &Zone, monthly: bool) -> Result<Vec<ReportRow>> {
+    let q = &f.query;
+    let mut newest = conn.prepare(&format!(
+        "SELECT timestamp_ms FROM history_stats WHERE {PREDICATE} ORDER BY timestamp_ms DESC LIMIT 1"
+    ))?;
+    let mut sums = conn.prepare(&format!(
+        "SELECT COUNT(*), COALESCE(SUM(words),0), COALESCE(SUM(est_total),0) FROM history_stats WHERE {PREDICATE}"
+    ))?;
+    let mut end = f.end;
+    let mut out = Vec::new();
+    while end > f.start {
+        let last: Option<i64> = newest
+            .query_row(params![user, f.start, end, q.device, q.provider, q.model, q.status], |r| r.get(0))
+            .optional()?;
+        let Some(last) = last else { break };
+        let day = parse_date(&zone.format(last, "%Y-%m-%d"))?;
+        let first = if monthly { day.first_of_month() } else { day };
+        let start = zone.date_ms(first)?.min(last).max(f.start);
+        let label = if monthly { first.strftime("%Y-%m").to_string() } else { first.to_string() };
+        out.push(sums.query_row(params![user, start, end, q.device, q.provider, q.model, q.status], |r| {
+            Ok(ReportRow {
+                label,
+                count: r.get::<_, i64>(0)?.max(0) as u64,
+                words: r.get::<_, i64>(1)?.max(0) as u64,
+                usd: r.get(2)?,
+            })
+        })?);
+        end = start;
+    }
+    Ok(out)
+}
+
+/// The numbers of the desktop companion's Overview, for one account and period.
+pub fn report(conn: &Connection, user: &str, f: &Filter, zone: &Zone) -> Result<ReportResponse> {
+    let q = &f.query;
+    let args = params![user, f.start, f.end, q.device, q.provider, q.model, q.status];
+    let latency = conn
+        .prepare(&format!(
+            "SELECT (stt_ms+COALESCE(llm_ms,0))/10*10 AS ms, COUNT(*) FROM history_stats WHERE {PREDICATE} AND status='ok' \
+            GROUP BY ms ORDER BY ms"
+        ))?
+        .query_map(args, |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)))?
+        .collect::<rusqlite::Result<_>>()?;
+    // A model used for both speech-to-text and cleanup is one row; words count once, for the transcription.
+    let models = conn
+        .prepare(&format!(
+            "SELECT model, SUM(n), SUM(w), SUM(usd) FROM ( \
+            SELECT stt_model AS model, COUNT(*) AS n, SUM(words) AS w, COALESCE(SUM(est_stt),0) AS usd \
+            FROM history_stats WHERE {PREDICATE} GROUP BY stt_model \
+            UNION ALL SELECT llm_model, COUNT(*), 0, COALESCE(SUM(est_llm),0) \
+            FROM history_stats WHERE {PREDICATE} AND llm_model IS NOT NULL GROUP BY llm_model) GROUP BY model ORDER BY model"
+        ))?
+        .query_map(args, |r| {
+            Ok(ReportRow {
+                label: r.get(0)?,
+                count: r.get::<_, i64>(1)?.max(0) as u64,
+                words: r.get::<_, i64>(2)?.max(0) as u64,
+                usd: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let today = parse_date(&zone.format(Timestamp::now().as_millisecond(), "%Y-%m-%d"))?;
+    let mut recent = f.clone();
+    recent.start = f.start.max(zone.date_ms(today.checked_sub(29.days())?)?);
+    Ok(ReportResponse {
+        totals: report_totals(conn, user, f)?,
+        latency,
+        daily: report_buckets(conn, user, &recent, zone, false)?,
+        months: report_buckets(conn, user, f, zone, true)?,
+        models,
+        devices: Vec::new(),
+    })
+}
+
+/// Encrypted entries, newest first, from the cursor in the query. `attention`: only failures and entries
+/// delivered without cleanup. Stops at `limit` entries or at the size limit of a pull page.
+pub fn history_page(conn: &Connection, user: &str, f: &Filter, attention: bool, limit: usize) -> Result<HistoryPage> {
+    let q = &f.query;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT entry_id,timestamp_ms,device_id,stats FROM history_stats WHERE {PREDICATE} \
+        AND (?8 IS NULL OR timestamp_ms<?8 OR (timestamp_ms=?8 AND entry_id<?9)) \
+        AND (NOT ?10 OR status='failed' OR fallback) ORDER BY timestamp_ms DESC,entry_id DESC"
+    ))?;
+    let mut record = conn.prepare(
+        "SELECT seq,hlc,payload FROM records WHERE user_id=?1 AND kind='history' AND id=?2 AND deleted=0 AND payload IS NOT NULL",
+    )?;
+    let mut rows = stmt.query(params![
+        user,
+        f.start,
+        f.end,
+        q.device,
+        q.provider,
+        q.model,
+        q.status,
+        q.before,
+        q.before_id,
+        attention
+    ])?;
+    let mut page = HistoryPage::default();
+    let mut last = None;
+    let mut bytes = 256;
+    while let Some(row) = rows.next()? {
+        let (id, ms): (String, i64) = (row.get(0)?, row.get(1)?);
+        // The statistics outlive the encrypted text after an encryption reset.
+        let found: Option<(i64, String, String)> =
+            record.query_row(params![user, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        let Some((seq, hlc, payload)) = found else { continue };
+        let change = Change {
+            seq: Some(seq),
+            kind: wisprcheap_sync::profile::KIND_HISTORY.into(),
+            id: id.clone(),
+            hlc,
+            deleted: false,
+            payload: Some(payload),
+            device: row.get(2)?,
+            stats: row.get::<_, String>(3).ok().and_then(|s| serde_json::from_str(&s).ok()),
+        };
+        let size = serde_json::to_vec(&change)?.len() + 1;
+        if page.entries.len() >= limit || (!page.entries.is_empty() && bytes + size > MAX_PULL_BYTES) {
+            page.next = last;
+            break;
+        }
+        bytes += size;
+        last = Some(HistoryCursor { before: ms, before_id: id });
+        page.entries.push(change);
+    }
+    Ok(page)
 }
 
 pub fn csv_cell(value: &str) -> String {

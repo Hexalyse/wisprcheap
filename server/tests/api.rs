@@ -695,3 +695,91 @@ async fn successful_sync_reports_and_pair_confirmation_are_account_scoped() {
     assert!(db::list_devices(&t.state.db.lock(), &other).unwrap().is_empty());
     assert_eq!(t.api("POST", "/v1/sync-complete", "", Some(json!({}))).await.0, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn report_adds_up_the_period_and_history_pages_go_back_in_time() {
+    let t = T::new();
+    let user = t.user("companion", false);
+    let token = t.pair(&user, "Laptop").await;
+    let phone = t.pair(&user, "Phone").await;
+    let mut old = history_change(1, "2026-08-31T21:59:00Z", 5); // August in Paris too
+    old["stats"]["sttMs"] = json!(1234);
+    let september = history_change(2, "2026-08-31T22:30:00Z", 7); // already September in Paris
+    let mut command = history_change(3, "2026-09-02T10:00:00Z", 11);
+    command["stats"]["mode"] = json!("command");
+    let mut failed = history_change(4, "2026-09-02T11:00:00Z", 0);
+    failed["stats"]["status"] = json!("failed");
+    failed["stats"]["llmModel"] = Value::Null;
+    for cost in ["costStt", "costLlm", "costTotal"] {
+        failed["stats"][cost] = Value::Null;
+    }
+    let mut fallback = history_change(5, "2026-09-03T10:00:00Z", 13);
+    fallback["stats"]["llmFailed"] = json!(true);
+    for tokens in ["inputTokens", "outputTokens"] {
+        fallback["stats"][tokens] = json!(0);
+    }
+    fallback["stats"]["costLlm"] = Value::Null;
+    fallback["stats"]["costTotal"] = json!(0.004);
+    let push = json!({"changes": [old, september, command, failed]});
+    assert_eq!(t.api("POST", "/v1/changes", &token, Some(push)).await.0, StatusCode::OK);
+    t.api("POST", "/v1/changes", &phone, Some(json!({"changes": [fallback]}))).await;
+
+    let (_, me) = t.api("GET", "/v1/me", &token, None).await;
+    assert_eq!(me["capabilities"]["reports"], true);
+    let get = async |uri: &str| {
+        let (status, body) = t.api("GET", uri, &token, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        body
+    };
+    let all = get("/v1/report?zone=Europe/Paris").await;
+    let totals = &all["totals"];
+    for (field, expected) in
+        [("recordings", 5), ("dictations", 3), ("commands", 1), ("failed", 1), ("fallbacks", 1), ("words", 36)]
+    {
+        assert_eq!(totals[field], expected, "{field}: {totals}");
+    }
+    assert_eq!(totals["unknownPrice"], 0, "{totals}");
+    assert_eq!(all["latency"], json!([[1300, 3], [1730, 1]]));
+    let months: Vec<_> = all["months"].as_array().unwrap().iter().map(|m| (&m["label"], &m["count"])).collect();
+    assert_eq!(months, [(&json!("2026-09"), &json!(4)), (&json!("2026-08"), &json!(1))]);
+    assert_eq!(all["devices"].as_array().unwrap().len(), 2);
+    let models = all["models"].as_array().unwrap();
+    assert_eq!((&models[0]["label"], &models[0]["count"]), (&json!("gpt-6-luna"), &json!(4)));
+    assert_eq!((&models[1]["words"], &models[1]["count"]), (&json!(36), &json!(5)));
+
+    // The device's own estimate counts, not the server's price.
+    let september = get("/v1/report?zone=Europe/Paris&from=2026-09-01").await;
+    assert_eq!(september["totals"]["words"], 31);
+    let usd = september["totals"]["totalUsd"].as_f64().unwrap();
+    // The failed transcription isn't billed.
+    assert!((usd - (2.0 * 0.00415 + 0.004)).abs() < 1e-9, "{september}");
+    // Offsets work where the zone isn't known.
+    let utc = get("/v1/report?zone=Nowhere&offset=0&from=2026-09-01").await;
+    assert_eq!(utc["totals"]["words"], 24);
+    assert_eq!(t.api("GET", "/v1/report?from=yesterday", &token, None).await.0, StatusCode::BAD_REQUEST);
+
+    let mut url = "/v1/history?limit=2".to_string();
+    let mut ids = Vec::new();
+    loop {
+        let page = get(&url).await;
+        ids.extend(page["entries"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()[35..].to_string()));
+        let next = &page["next"];
+        if next.is_null() {
+            break;
+        }
+        url = format!("/v1/history?limit=2&before={}&beforeId={}", next["before"], next["beforeId"].as_str().unwrap());
+    }
+    assert_eq!(ids, ["5", "4", "3", "2", "1"]);
+    let attention = get("/v1/history?attention=true").await;
+    assert_eq!(attention["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(attention["entries"][0]["payload"], "e1.fixture");
+
+    let id = |n: usize| format!("00000000-0000-4000-8000-{n:012x}");
+    let (_, known) = t.api("POST", "/v1/history/known", &token, Some(json!({"ids": [id(1), id(9)]}))).await;
+    assert_eq!(known["known"], json!([id(1)]));
+    // Another account sees none of it.
+    let stranger = t.pair(&t.user("stranger", false), "Other").await;
+    assert_eq!(t.api("GET", "/v1/report", &stranger, None).await.1["totals"]["recordings"], 0);
+    let (_, known) = t.api("POST", "/v1/history/known", &stranger, Some(json!({"ids": [id(1)]}))).await;
+    assert_eq!(known["known"], json!([]));
+}

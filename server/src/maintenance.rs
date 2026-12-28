@@ -3,6 +3,7 @@ use crate::{AppState, Db, db, util::now_s};
 use anyhow::Result;
 use rusqlite::params;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub fn cleanup(state: &AppState) -> Result<()> {
     let mut conn = state.db.lock();
@@ -41,25 +42,42 @@ pub fn cleanup(state: &AppState) -> Result<()> {
     Ok(())
 }
 
+/// Backups in `dir`, oldest first (their names start with the date).
+fn backups(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("wisprcheap-") && n.ends_with(".db"))
+        })
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// How long to wait before the next daily backup: until the latest one in `dir` is a day old. Zero when
+/// there's none, so restarting the server never postpones a backup.
+pub fn until_daily_backup(dir: &Path) -> Duration {
+    const DAY: Duration = Duration::from_secs(86_400);
+    let files = backups(dir).unwrap_or_default();
+    // Those dated in the future (the clock was wrong) have no age, and don't count.
+    let ages = files.iter().filter_map(|f| f.metadata().ok()?.modified().ok()?.elapsed().ok());
+    ages.min().map_or(Duration::ZERO, |age| DAY.saturating_sub(age))
+}
+
 pub fn backup(database: &Db, dir: &Path) -> Result<PathBuf> {
     db::meta_set(&database.lock(), "backup_last_attempt", &now_s().to_string())?;
     let operation = || -> Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
-        let target = dir.join(format!("wisprcheap-{}.db", crate::util::utc_format(jiff::Timestamp::now(), "%Y%m%d-%H%M%S-%N")));
+        let target =
+            dir.join(format!("wisprcheap-{}.db", crate::util::utc_format(jiff::Timestamp::now(), "%Y%m%d-%H%M%S-%N")));
         if let Err(e) = database.backup_to(&target) {
             let _ = std::fs::remove_file(&target);
             return Err(e);
         }
-        let mut old: Vec<_> = std::fs::read_dir(dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("wisprcheap-") && n.ends_with(".db"))
-            })
-            .collect();
-        old.sort();
+        let mut old = backups(dir)?;
         while old.len() > 7 {
             std::fs::remove_file(old.remove(0))?;
         }
@@ -135,7 +153,22 @@ mod tests {
                 .unwrap();
             assert_eq!((deleted, payload, seq), (1, None, 2));
         }
-        let path = backup(&state.db, &dir.path().join("backups")).unwrap();
+        let backup_dir = dir.path().join("backups");
+        assert_eq!(until_daily_backup(&backup_dir), Duration::ZERO, "the first backup doesn't wait");
+        let path = backup(&state.db, &backup_dir).unwrap();
+        let wait = until_daily_backup(&backup_dir);
+        assert!(wait > Duration::from_secs(86_000) && wait <= Duration::from_secs(86_400), "{wait:?}");
+        let yesterday = std::time::SystemTime::now() - Duration::from_secs(90_000);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(yesterday).unwrap();
+        assert_eq!(until_daily_backup(&backup_dir), Duration::ZERO, "overdue after a restart");
+        // One made while the clock was wrong neither delays nor repeats the next ones.
+        let future = backup_dir.join("wisprcheap-20990101-000000-000000000.db");
+        std::fs::write(&future, "").unwrap();
+        let in_a_year = std::time::SystemTime::now() + Duration::from_secs(365 * 86_400);
+        std::fs::File::options().write(true).open(&future).unwrap().set_modified(in_a_year).unwrap();
+        assert_eq!(until_daily_backup(&backup_dir), Duration::ZERO);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+        assert!(until_daily_backup(&backup_dir) > Duration::from_secs(86_000));
         let restored = rusqlite::Connection::open(path).unwrap();
         assert_eq!(restored.query_row("SELECT COUNT(*) FROM records", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert!(db::meta_get(&state.db.lock(), "backup_last_success").unwrap().is_some());

@@ -101,7 +101,8 @@ impl SyncState {
 
     /// Queue a local change, replacing an older queued change of the same record.
     pub fn queue(&mut self, change: Change) {
-        self.outbox.retain(|o| !(o.kind == change.kind && o.id == change.id));
+        self.outbox
+            .retain(|o| !(o.kind == change.kind && o.id == change.id));
         self.outbox.push(change);
     }
 }
@@ -129,7 +130,11 @@ pub struct StateLock {
 impl StateLock {
     pub async fn acquire(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE))?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(LOCK_FILE))?;
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             match file.try_lock() {
@@ -138,7 +143,9 @@ impl StateLock {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(anyhow!("another wisprcheap process is syncing; try again later"));
+                    return Err(anyhow!(
+                        "another wisprcheap process is syncing; try again later"
+                    ));
                 }
                 Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
             }

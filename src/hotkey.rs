@@ -7,7 +7,7 @@
 //! Never inject keys while the hotkey is held: any key combined with Ctrl+Win can trigger a Windows
 //! shortcut (e.g. Ctrl+Win+F24 toggles the touchpad).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -260,13 +260,26 @@ pub enum State {
     Suppressed,
 }
 
+/// Windows repeats a held key at least once a second. A key pressed "again" after a longer silence was
+/// released without us seeing it (lock screen, UAC prompt, a window running as administrator).
+const REPEAT_GAP: Duration = Duration::from_millis(1500);
+
+#[derive(Debug, Clone, Copy)]
+struct Press {
+    /// Last key-down event (the press or its auto-repeat).
+    seen: Instant,
+    /// The system agreed that the key is held. Only then is its word taken for a release: it may never
+    /// see a key that another program intercepts.
+    confirmed: bool,
+}
+
 pub struct PushToTalk {
     opts: HotkeyConfig,
     dictation: Combo,
     command: Option<Combo>,
     add_word: Option<Combo>,
     all_codes: HashSet<KeyCode>,
-    pressed: HashSet<KeyCode>,
+    pressed: HashMap<KeyCode, Press>,
     state: State,
     mode: Mode,
     pressed_at: Instant,
@@ -283,7 +296,7 @@ impl PushToTalk {
             command: None,
             add_word: None,
             all_codes: HashSet::new(),
-            pressed: HashSet::new(),
+            pressed: HashMap::new(),
             state: State::Idle,
             mode: Mode::Dictation,
             pressed_at: Instant::now(),
@@ -335,11 +348,16 @@ impl PushToTalk {
 
     /// True while any key used by one of the shortcuts is physically held.
     pub fn is_any_hotkey_key_down(&self) -> bool {
-        self.pressed.iter().any(|c| self.all_codes.contains(c))
+        self.pressed.keys().any(|c| self.all_codes.contains(c))
+    }
+
+    /// This shortcut key is held, but `check_held` hasn't seen it down yet.
+    pub fn is_unconfirmed(&self, code: KeyCode) -> bool {
+        self.all_codes.contains(&code) && self.pressed.get(&code).is_some_and(|p| !p.confirmed)
     }
 
     pub fn is_win_down(&self) -> bool {
-        self.pressed.contains(&keys::META) || self.pressed.contains(&keys::META_RIGHT)
+        self.pressed.contains_key(&keys::META) || self.pressed.contains_key(&keys::META_RIGHT)
     }
 
     /// Call right before injecting keystrokes so they aren't mistaken for user input.
@@ -366,7 +384,7 @@ impl PushToTalk {
         combo.is_some_and(|c| {
             !c.is_empty()
                 && c.iter()
-                    .all(|group| group.iter().any(|code| self.pressed.contains(code)))
+                    .all(|group| group.iter().any(|code| self.pressed.contains_key(code)))
         })
     }
 
@@ -374,22 +392,55 @@ impl PushToTalk {
         self.held(Some(&self.dictation)) || self.held(self.command.as_ref())
     }
 
-    pub fn key_down(&mut self, code: KeyCode) -> Output {
-        self.key_down_at(code, Instant::now())
+    /// Compare the keys we think are held with `probe` (is this key physically down?), and release those
+    /// whose release we missed. Without this, a missed release keeps the recording running.
+    pub fn check_held(&mut self, now: Instant, probe: impl Fn(KeyCode) -> Option<bool>) -> Output {
+        let mut released = Vec::new();
+        for (&code, press) in &mut self.pressed {
+            match probe(code) {
+                Some(true) => press.confirmed = true,
+                Some(false) if press.confirmed => released.push(code),
+                _ => {}
+            }
+        }
+        self.release(&released, now)
     }
 
-    pub fn key_up(&mut self, code: KeyCode) -> Output {
-        self.key_up_at(code, Instant::now())
+    fn release(&mut self, codes: &[KeyCode], now: Instant) -> Output {
+        let mut out = Output::default();
+        for &code in codes {
+            let released = self.key_up_at(code, now);
+            out.events.extend(released.events);
+            out.arm_tap_timer = released.arm_tap_timer.or(out.arm_tap_timer);
+        }
+        out
     }
 
     pub fn key_down_at(&mut self, code: KeyCode, now: Instant) -> Output {
         let mut out = Output::default();
-        if self.pressed.contains(&code) {
-            return out; // auto-repeat
+        if let Some(press) = self.pressed.get_mut(&code) {
+            if now.saturating_duration_since(press.seen) < REPEAT_GAP {
+                press.seen = now;
+                return out; // auto-repeat
+            }
+            // This key's release was missed; those of the other silent keys probably were too.
+            let missed: Vec<KeyCode> = self
+                .pressed
+                .iter()
+                .filter(|(_, p)| now.saturating_duration_since(p.seen) >= REPEAT_GAP)
+                .map(|(&c, _)| c)
+                .collect();
+            out = self.release(&missed, now);
         }
         let was_session = self.session_held();
         let was_add_word = self.held(self.add_word.as_ref());
-        self.pressed.insert(code);
+        self.pressed.insert(
+            code,
+            Press {
+                seen: now,
+                confirmed: false,
+            },
+        );
 
         if !self.all_codes.contains(&code) {
             let injected = now < self.ignore_other_keys_until;
@@ -674,6 +725,56 @@ mod tests {
         h.sleep(300);
         h.up(&[F14, F13]);
         assert_eq!(h.events, ["start:dictation", "stop:dictation"]);
+    }
+
+    #[test]
+    fn missed_release_is_noticed() {
+        let mut h = Harness::new();
+        h.down(&[F13, F14]);
+        assert!(h.ptt.is_unconfirmed(F14));
+        // The system sees both keys, then neither: their release happened out of our sight.
+        let out = h.ptt.check_held(h.now, |_| Some(true));
+        h.record(out);
+        assert!(!h.ptt.is_unconfirmed(F14));
+        h.sleep(500);
+        assert_eq!(h.events, ["start:dictation"]);
+        let out = h.ptt.check_held(h.now, |_| Some(false));
+        h.record(out);
+        assert_eq!(h.events, ["start:dictation", "stop:dictation"]);
+        assert!(!h.ptt.is_any_hotkey_key_down());
+    }
+
+    #[test]
+    fn keys_the_system_never_saw_are_not_released() {
+        let mut h = Harness::new();
+        h.down(&[F13, F14]);
+        for answer in [Some(false), None] {
+            h.sleep(500);
+            let out = h.ptt.check_held(h.now, |_| answer);
+            h.record(out);
+        }
+        assert_eq!(h.events, ["start:dictation"]);
+    }
+
+    #[test]
+    fn a_press_after_a_long_silence_is_a_new_one() {
+        let mut h = Harness::new();
+        // F14 repeats while held; F13 is silent, as only the last key repeats.
+        h.down(&[F13, F14]);
+        for _ in 0..10 {
+            h.sleep(400);
+            h.down(&[F14]);
+        }
+        assert_eq!(h.events, ["start:dictation"]);
+        // Both releases are missed. The next F13 alone must not count as the whole shortcut.
+        h.sleep(5000);
+        h.down(&[F13]);
+        assert_eq!(h.events, ["start:dictation", "stop:dictation"]);
+        h.down(&[F14]);
+        h.sleep(300);
+        h.up(&[F14, F13]);
+        assert_eq!(h.events.len(), 4);
+        assert_eq!(h.events[2..], ["start:dictation", "stop:dictation"]);
     }
 
     #[test]

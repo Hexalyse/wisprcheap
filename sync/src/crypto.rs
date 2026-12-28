@@ -71,7 +71,9 @@ impl KdfParams {
             || self.m < 8 * self.p
             || self.m > 65_536
         {
-            return Err(CryptoError::Kdf("unsupported Argon2 parameters (maximum 64 MiB, 10 iterations, 8 lanes)".into()));
+            return Err(CryptoError::Kdf(
+                "unsupported Argon2 parameters (maximum 64 MiB, 10 iterations, 8 lanes)".into(),
+            ));
         }
         Ok(())
     }
@@ -87,9 +89,7 @@ pub fn derive_passphrase_key(passphrase: &str, salt: &[u8], params: &KdfParams) 
     let p = argon2::Params::new(params.m, params.t, params.p, Some(32)).map_err(|e| CryptoError::Kdf(e.to_string()))?;
     let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, p);
     let mut out = [0u8; 32];
-    argon
-        .hash_password_into(normalized.as_bytes(), salt, &mut out)
-        .map_err(|e| CryptoError::Kdf(e.to_string()))?;
+    argon.hash_password_into(normalized.as_bytes(), salt, &mut out).map_err(|e| CryptoError::Kdf(e.to_string()))?;
     Ok(out)
 }
 
@@ -133,9 +133,7 @@ pub fn open(key: &[u8; 32], aad: &[u8], envelope: &str) -> Result<Vec<u8>, Crypt
     let (nonce, ct) = bytes.split_at(NONCE_LEN);
     let nonce: [u8; NONCE_LEN] = nonce.try_into().expect("12 bytes");
     let cipher = Aes256Gcm::new_from_slice(key).expect("32-byte key");
-    cipher
-        .decrypt((&nonce).into(), Payload { msg: ct, aad })
-        .map_err(|_| CryptoError::Decrypt)
+    cipher.decrypt((&nonce).into(), Payload { msg: ct, aad }).map_err(|_| CryptoError::Decrypt)
 }
 
 fn wrap_aad(user_id: &str) -> Vec<u8> {
@@ -191,9 +189,8 @@ impl DataKey {
             .trim()
             .strip_prefix(DATA_KEY_PREFIX)
             .ok_or_else(|| CryptoError::Encoding("a data key starts with wck_".into()))?;
-        let bytes: [u8; 32] = unb64(body)?
-            .try_into()
-            .map_err(|_| CryptoError::Encoding("a data key is 32 bytes".into()))?;
+        let bytes: [u8; 32] =
+            unb64(body)?.try_into().map_err(|_| CryptoError::Encoding("a data key is 32 bytes".into()))?;
         Ok(Self::from_bytes(bytes))
     }
 
@@ -215,11 +212,24 @@ impl DataKey {
     }
 
     /// Deterministic variant for test vectors only.
-    pub fn encrypt_record_with_nonce(&self, user_id: &str, kind: &str, id: &str, value: &serde_json::Value, nonce: &[u8; 12]) -> String {
+    pub fn encrypt_record_with_nonce(
+        &self,
+        user_id: &str,
+        kind: &str,
+        id: &str,
+        value: &serde_json::Value,
+        nonce: &[u8; 12],
+    ) -> String {
         seal_with_nonce(&self.enc, nonce, &record_aad(user_id, kind, id), &record_plaintext(value))
     }
 
-    pub fn decrypt_record(&self, user_id: &str, kind: &str, id: &str, envelope: &str) -> Result<serde_json::Value, CryptoError> {
+    pub fn decrypt_record(
+        &self,
+        user_id: &str,
+        kind: &str,
+        id: &str,
+        envelope: &str,
+    ) -> Result<serde_json::Value, CryptoError> {
         let plain = open(&self.enc, &record_aad(user_id, kind, id), envelope)?;
         let doc: serde_json::Value =
             serde_json::from_slice(&plain).map_err(|e| CryptoError::Encoding(format!("record JSON: {e}")))?;

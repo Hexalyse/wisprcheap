@@ -26,8 +26,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+        run: rustup toolchain install stable --profile minimal -c clippy -c rustfmt && rustup default stable
       - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt -p wisprcheap-sync -p wisprcheap-server --check
+      - name: Lint
+        run: cargo clippy --locked -p wisprcheap-sync -p wisprcheap-server --all-targets -- -D warnings
       - name: Test the sync crate and the server
         run: cargo test --locked -p wisprcheap-sync -p wisprcheap-server
 

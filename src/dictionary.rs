@@ -331,14 +331,8 @@ output:
 ";
 
     fn temp_file(text: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let file = std::env::temp_dir().join(format!(
-            "wisprcheap-dict-{}-{nanos}.yaml",
-            std::process::id()
-        ));
+        let file =
+            std::env::temp_dir().join(format!("wisprcheap-dict-{}.yaml", uuid::Uuid::new_v4()));
         std::fs::write(&file, text).unwrap();
         file
     }

@@ -11,9 +11,11 @@ use jiff::ToSpan;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use wisprcheap_sync::{crypto::DataKey, profile::KIND_HISTORY, protocol::MeResponse};
 
 use crate::config::{ConfigArgs, load_config_lenient, validate_config_text};
-use crate::history::{HistoryEntry, read_history};
+use crate::history::{HistoryEntry, for_each_entry, read_history};
+use crate::sync::state::SyncState;
 use crate::yaml_edit::YamlText;
 
 pub const PREFIX: &str = "ui-v1 ";
@@ -490,7 +492,7 @@ fields![
         "output.restoreClipboard",
         "Restore the previous clipboard after pasting",
         Bool,
-        "Restores plain-text clipboard content"
+        "Text, images and copied files"
     ),
     (
         "Output & privacy",
@@ -532,7 +534,7 @@ fields![
         "history.logDictatedText",
         "Write dictated text in the log",
         Bool,
-        "Also disabled automatically when dictation history is off"
+        "Your dictations are in the history either way. Ignored when the history is off"
     ),
 ];
 
@@ -803,6 +805,17 @@ pub struct StatRow {
     pub usd: f64,
 }
 
+impl StatRow {
+    fn empty(label: String) -> Self {
+        Self {
+            label,
+            words: 0,
+            count: 0,
+            usd: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Activity {
     pub scope: ActivityScope,
@@ -813,7 +826,13 @@ pub struct Activity {
     pub models: Vec<StatRow>,
     pub entries: Vec<HistoryEntry>,
     pub matches: usize,
+    /// There may be more matches than `matches`: the search stopped before the oldest recordings.
+    #[serde(default)]
+    pub more: bool,
 }
+
+/// How many matching recordings are shown.
+const SHOWN: usize = 200;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -834,50 +853,131 @@ impl std::fmt::Display for ActivityScope {
 
 /// `date` minus `days` days, clamped to the earliest representable date.
 fn days_before(date: Date, days: i64) -> Date {
-    date.checked_sub(days.clamp(0, 7_000_000).days()).unwrap_or(Date::MIN)
+    date.checked_sub(days.clamp(0, 7_000_000).days())
+        .unwrap_or(Date::MIN)
 }
 
-pub fn activity(
-    entries: &[HistoryEntry],
-    query: &str,
+/// What the user asked to see.
+struct ActivityFilter {
+    query: String,
     errors_only: bool,
-    days: Option<u32>,
+    /// First day included, in local time.
+    since: Option<Date>,
     scope: ActivityScope,
-    device_id: Option<&str>,
-) -> Activity {
-    let tz = jiff::tz::TimeZone::system();
-    let today = crate::history::now_local().date();
-    let cutoff = days.map(|d| days_before(today, i64::from(d.saturating_sub(1))));
-    let mut totals = Totals::default();
-    let mut daily = BTreeMap::<String, StatRow>::new();
-    let mut months = BTreeMap::<String, StatRow>::new();
-    let mut models = BTreeMap::<String, StatRow>::new();
-    let mut timings = Vec::new();
-    let query = query.to_lowercase();
-    let mut matches = Vec::new();
-    for entry in entries {
-        if scope == ActivityScope::CurrentDevice
+    device_id: Option<String>,
+}
+
+impl ActivityFilter {
+    fn new(
+        query: &str,
+        errors_only: bool,
+        days: Option<u32>,
+        scope: ActivityScope,
+        device_id: Option<&str>,
+    ) -> Self {
+        let today = crate::history::now_local().date();
+        Self {
+            query: query.to_lowercase(),
+            errors_only,
+            since: days.map(|d| days_before(today, i64::from(d.saturating_sub(1)))),
+            scope,
+            device_id: device_id.map(String::from),
+        }
+    }
+
+    /// Whether the entry counts at all: device and period.
+    fn includes(&self, entry: &HistoryEntry, date: Option<Date>) -> bool {
+        let other_device = self.scope == ActivityScope::CurrentDevice
             && entry
                 .device
                 .as_deref()
-                .is_some_and(|id| Some(id) != device_id)
-        {
-            continue;
+                .is_some_and(|id| Some(id) != self.device_id.as_deref());
+        !other_device
+            && self
+                .since
+                .is_none_or(|since| date.is_some_and(|d| d >= since))
+    }
+
+    /// Whether the entry is listed: search and "errors only".
+    fn matches(&self, entry: &HistoryEntry) -> bool {
+        let attention =
+            entry.error.is_some() || entry.polish.as_ref().is_some_and(|p| p.error.is_some());
+        (!self.errors_only || attention)
+            && (self.query.is_empty()
+                || [
+                    &entry.text,
+                    &entry.raw,
+                    &entry.transcription.model,
+                    entry.error.as_deref().unwrap_or(""),
+                ]
+                .iter()
+                .any(|s| s.to_lowercase().contains(&self.query)))
+    }
+}
+
+/// Adds up entries one by one, keeping only the ones to show.
+struct Summary {
+    filter: ActivityFilter,
+    tz: jiff::tz::TimeZone,
+    today: Date,
+    totals: Totals,
+    daily: BTreeMap<String, StatRow>,
+    months: BTreeMap<String, StatRow>,
+    models: BTreeMap<String, StatRow>,
+    /// Processing time (ms) → recordings.
+    latency: BTreeMap<u64, usize>,
+    matches: usize,
+    more: bool,
+    latest: Vec<(Option<jiff::Timestamp>, HistoryEntry)>,
+}
+
+fn add_row(rows: &mut BTreeMap<String, StatRow>, row: StatRow) {
+    let sum = rows
+        .entry(row.label.clone())
+        .or_insert_with(|| StatRow::empty(row.label));
+    sum.words += row.words;
+    sum.count += row.count;
+    sum.usd += row.usd;
+}
+
+impl Summary {
+    fn new(filter: ActivityFilter) -> Self {
+        Self {
+            filter,
+            tz: jiff::tz::TimeZone::system(),
+            today: crate::history::now_local().date(),
+            totals: Totals::default(),
+            daily: BTreeMap::new(),
+            months: BTreeMap::new(),
+            models: BTreeMap::new(),
+            latency: BTreeMap::new(),
+            matches: 0,
+            more: false,
+            latest: Vec::new(),
         }
-        let date = crate::history::parse_timestamp(&entry.ts).map(|t| tz.to_datetime(t).date());
-        if cutoff.is_some_and(|c| date.is_none_or(|d| d < c)) {
-            continue;
+    }
+
+    fn add(&mut self, entry: HistoryEntry) {
+        let time = crate::history::parse_timestamp(&entry.ts);
+        let date = time.map(|t| self.tz.to_datetime(t).date());
+        if !self.filter.includes(&entry, date) {
+            return;
         }
+        let totals = &mut self.totals;
+        let (stt_usd, llm_usd) = (entry.cost_usd.transcription, entry.cost_usd.polish);
+        let usd = entry
+            .cost_usd
+            .total
+            .unwrap_or(stt_usd.unwrap_or(0.0) + llm_usd.unwrap_or(0.0));
         totals.recordings += 1;
         totals.failures += usize::from(entry.error.is_some());
-        totals.fallbacks += usize::from(entry.polish.as_ref().is_some_and(|p| p.error.is_some()));
+        totals.fallbacks += usize::from(
+            entry.error.is_none() && entry.polish.as_ref().is_some_and(|p| p.error.is_some()),
+        );
         totals.audio_minutes += entry.duration_sec / 60.0;
-        let cost = entry.cost_usd.total.unwrap_or_else(|| {
-            entry.cost_usd.transcription.unwrap_or(0.0) + entry.cost_usd.polish.unwrap_or(0.0)
-        });
-        totals.stt_usd += entry.cost_usd.transcription.unwrap_or(0.0);
-        totals.llm_usd += entry.cost_usd.polish.unwrap_or(0.0);
-        totals.total_usd += cost;
+        totals.stt_usd += stt_usd.unwrap_or(0.0);
+        totals.llm_usd += llm_usd.unwrap_or(0.0);
+        totals.total_usd += usd;
         if entry.error.is_none() && entry.words > 0 {
             totals.words += entry.words;
             if entry.mode.as_deref() == Some("command") {
@@ -886,101 +986,127 @@ pub fn activity(
                 totals.dictations += 1;
             }
             totals.unknown_prices += usize::from(
-                entry.cost_usd.transcription.is_none()
+                stt_usd.is_none()
                     || (entry.polish.as_ref().is_some_and(|p| p.error.is_none())
-                        && entry.cost_usd.polish.is_none()),
+                        && llm_usd.is_none()),
             );
-            timings.push(entry.transcription.ms + entry.polish.as_ref().map(|p| p.ms).unwrap_or(0));
+            let ms = entry.transcription.ms + entry.polish.as_ref().map(|p| p.ms).unwrap_or(0);
+            *self.latency.entry(ms).or_default() += 1;
         }
-        let add = |map: &mut BTreeMap<String, StatRow>, label: String| {
-            let row = map.entry(label.clone()).or_insert(StatRow {
-                label,
-                words: 0,
-                count: 0,
-                usd: 0.0,
-            });
-            row.words += entry.words;
-            row.count += 1;
-            row.usd += cost;
+        let row = |label: String, words: usize, usd: f64| StatRow {
+            label,
+            words,
+            count: 1,
+            usd,
         };
         if let Some(date) = date {
-            if date >= days_before(today, 29) {
-                add(&mut daily, date.to_string());
+            if date >= days_before(self.today, 29) {
+                add_row(&mut self.daily, row(date.to_string(), entry.words, usd));
             }
-            add(&mut months, date.strftime("%Y-%m").to_string());
+            let month = date.strftime("%Y-%m").to_string();
+            add_row(&mut self.months, row(month, entry.words, usd));
         }
-        let stt = models
-            .entry(entry.transcription.model.clone())
-            .or_insert(StatRow {
-                label: entry.transcription.model.clone(),
-                words: 0,
-                count: 0,
-                usd: 0.0,
-            });
-        stt.count += 1;
-        stt.words += entry.words;
-        stt.usd += entry.cost_usd.transcription.unwrap_or(0.0);
+        let stt_model = entry.transcription.model.clone();
+        add_row(
+            &mut self.models,
+            row(stt_model, entry.words, stt_usd.unwrap_or(0.0)),
+        );
         if let Some(polish) = &entry.polish {
-            let llm = models.entry(polish.model.clone()).or_insert(StatRow {
-                label: polish.model.clone(),
-                words: 0,
-                count: 0,
-                usd: 0.0,
-            });
-            llm.count += 1;
-            llm.usd += entry.cost_usd.polish.unwrap_or(0.0);
+            add_row(
+                &mut self.models,
+                row(polish.model.clone(), 0, llm_usd.unwrap_or(0.0)),
+            );
         }
-        if errors_only
-            && entry.error.is_none()
-            && entry.polish.as_ref().is_none_or(|p| p.error.is_none())
-        {
-            continue;
-        }
-        if !query.is_empty()
-            && ![
-                &entry.text,
-                &entry.raw,
-                &entry.transcription.model,
-                entry.error.as_deref().unwrap_or(""),
-            ]
-            .iter()
-            .any(|s| s.to_lowercase().contains(&query))
-        {
-            continue;
-        }
-        matches.push(entry.clone());
+        self.add_match(entry);
     }
-    timings.sort_unstable();
-    if !timings.is_empty() {
-        totals.median_ms = timings[(timings.len() - 1) / 2];
-        totals.p95_ms = timings[(timings.len() * 95).div_ceil(100).saturating_sub(1)];
-    }
-    let count = matches.len();
-    // Synced/imported entries need not arrive in chronological order.
-    matches.sort_by_cached_key(|entry| crate::history::parse_timestamp(&entry.ts));
-    let entries = matches.into_iter().rev().take(200).collect();
-    for offset in (0..30).rev() {
-        let date = days_before(today, offset);
-        if cutoff.is_some_and(|c| date < c) {
-            continue;
+
+    /// List the entry if it matches, without counting it in the totals.
+    fn add_match(&mut self, entry: HistoryEntry) {
+        if self.filter.matches(&entry) {
+            self.matches += 1;
+            let time = crate::history::parse_timestamp(&entry.ts);
+            self.latest.push((time, entry));
+            if self.latest.len() >= 2 * SHOWN {
+                self.keep_latest();
+            }
         }
-        let label = date.to_string();
-        daily.entry(label.clone()).or_insert(StatRow {
-            label,
-            words: 0,
-            count: 0,
-            usd: 0.0,
-        });
     }
-    Activity {
-        scope,
-        source: String::new(),
-        totals,
-        daily: daily.into_values().collect(),
-        months: months.into_values().rev().collect(),
-        models: models.into_values().collect(),
-        entries,
-        matches: count,
+
+    /// Synced and imported entries need not arrive in chronological order.
+    fn keep_latest(&mut self) {
+        self.latest
+            .sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+        self.latest.truncate(SHOWN);
+    }
+
+    /// Add the totals of the entries the server has.
+    fn add_report(&mut self, report: wisprcheap_sync::protocol::ReportResponse) {
+        let n = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+        let (sum, r) = (&mut self.totals, report.totals);
+        sum.recordings += n(r.recordings);
+        sum.dictations += n(r.dictations);
+        sum.commands += n(r.commands);
+        sum.words += n(r.words);
+        sum.audio_minutes += r.audio_minutes;
+        sum.stt_usd += r.stt_usd;
+        sum.llm_usd += r.llm_usd;
+        sum.total_usd += r.total_usd;
+        sum.failures += n(r.failed);
+        sum.fallbacks += n(r.fallbacks);
+        sum.unknown_prices += n(r.unknown_price);
+        for (rows, added) in [
+            (&mut self.daily, report.daily),
+            (&mut self.months, report.months),
+            (&mut self.models, report.models),
+        ] {
+            for r in added {
+                let row = StatRow {
+                    label: r.label,
+                    words: n(r.words),
+                    count: n(r.count),
+                    usd: r.usd,
+                };
+                add_row(rows, row);
+            }
+        }
+        for (ms, count) in report.latency {
+            *self.latency.entry(ms).or_default() += n(count);
+        }
+    }
+
+    fn finish(mut self, source: String) -> Activity {
+        let count: usize = self.latency.values().sum();
+        // The time of the `rank`th fastest recording.
+        let nth = |rank: usize| {
+            let mut seen = 0;
+            self.latency
+                .iter()
+                .find(|(_, n)| {
+                    seen += **n;
+                    seen >= rank
+                })
+                .map_or(0, |(&ms, _)| ms)
+        };
+        self.totals.median_ms = nth(count.div_ceil(2));
+        self.totals.p95_ms = nth((count * 95).div_ceil(100));
+        for offset in 0..30 {
+            let date = days_before(self.today, offset);
+            if self.filter.since.is_none_or(|since| date >= since) {
+                add_row(&mut self.daily, StatRow::empty(date.to_string()));
+            }
+        }
+        self.keep_latest();
+        Activity {
+            scope: self.filter.scope,
+            source,
+            totals: self.totals,
+            daily: self.daily.into_values().collect(),
+            months: self.months.into_values().rev().collect(),
+            models: self.models.into_values().collect(),
+            entries: self.latest.into_iter().map(|(_, entry)| entry).collect(),
+            matches: self.matches,
+            more: self.more,
+        }
     }
 }
 
@@ -1020,42 +1146,36 @@ pub async fn handle_request_at(args: ConfigArgs, request: Request, state_dir: Pa
             .unwrap_or_else(|e| Reply::Error(e.to_string()));
     };
     let result = async {
-        let (loaded, mut entries, device_id) = tokio::task::spawn_blocking(move || {
+        let (loaded, state) = tokio::task::spawn_blocking(move || {
             let (loaded, _) = load_config_lenient(&args)?;
-            let entries = read_history(&crate::paths::resolve(
-                &loaded.base_dir,
-                &loaded.config.history.path,
-            ));
-            let device_id = crate::sync::state::device_id(&state_dir);
-            Ok::<_, anyhow::Error>((loaded, entries, device_id))
+            Ok::<_, anyhow::Error>((loaded, SyncState::load(&state_dir)))
         })
         .await??;
-        let source = if scope == ActivityScope::AllDevices && loaded.config.sync.enabled() {
+        let file = crate::paths::resolve(&loaded.base_dir, &loaded.config.history.path);
+        let device_id = Some(state.device_id.as_str()).filter(|id| !id.is_empty());
+        let filter = ActivityFilter::new(&query, errors_only, days, scope, device_id);
+        if scope == ActivityScope::AllDevices && loaded.config.sync.enabled() {
             // Fit within the local IPC deadline, and keep network work off the dictation actor.
-            entries = tokio::time::timeout(
+            return tokio::time::timeout(
                 std::time::Duration::from_secs(12),
-                account_history(&loaded.config.sync, entries),
+                account_activity(&loaded.config.sync, file, state, filter),
             )
             .await
             .map_err(|_| {
                 anyhow!("Loading all-device history timed out. Check sync and refresh to retry.")
-            })??;
-            "All synced devices, including local recordings waiting to sync."
-        } else if scope == ActivityScope::AllDevices {
+            })?;
+        }
+        let source = if scope == ActivityScope::AllDevices {
             "Sync is not connected; showing only history available on this computer."
         } else {
             "Recordings from this computer, including history recorded before pairing."
         };
-        let mut data = activity(
-            &entries,
-            &query,
-            errors_only,
-            days,
-            scope,
-            device_id.as_deref(),
-        );
-        data.source = source.into();
-        Ok::<_, anyhow::Error>(data)
+        tokio::task::spawn_blocking(move || {
+            let mut summary = Summary::new(filter);
+            for_each_entry(&file, 0, |entry| summary.add(entry));
+            Ok(summary.finish(source.into()))
+        })
+        .await?
     }
     .await;
     match result {
@@ -1078,48 +1198,200 @@ fn history_id(entry: &HistoryEntry, device_id: &str) -> String {
         })
 }
 
-async fn account_history(
-    sync: &crate::config::SyncConfig,
-    local: Vec<HistoryEntry>,
-) -> Result<Vec<HistoryEntry>> {
-    use wisprcheap_sync::{crypto::DataKey, profile::KIND_HISTORY};
-    let key = DataKey::import(&sync.key).map_err(|_| {
-        anyhow!("Unlock sync with `wisprcheap sync unlock` before loading all-device history.")
-    })?;
-    let server = crate::sync::client::normalize_server(&sync.server).map_err(|e| anyhow!(e))?;
-    let client = crate::sync::client::Client::new(&server, &sync.token);
-    let me = client.me().await?;
-    if me
-        .keyring
-        .as_ref()
-        .is_some_and(|ring| ring.key_id != key.key_id())
-    {
-        bail!("The sync encryption key changed. Run `wisprcheap sync unlock`, then refresh.");
+/// The account's sync server and encryption key.
+struct Account {
+    client: crate::sync::client::Client,
+    me: MeResponse,
+    key: DataKey,
+}
+
+impl Account {
+    async fn open(sync: &crate::config::SyncConfig) -> Result<Self> {
+        let key = DataKey::import(&sync.key).map_err(|_| {
+            anyhow!("Unlock sync with `wisprcheap sync unlock` before loading all-device history.")
+        })?;
+        let server = crate::sync::client::normalize_server(&sync.server).map_err(|e| anyhow!(e))?;
+        let client = crate::sync::client::Client::new(&server, &sync.token);
+        let me = client.me().await?;
+        if me
+            .keyring
+            .as_ref()
+            .is_some_and(|ring| ring.key_id != key.key_id())
+        {
+            bail!("The sync encryption key changed. Run `wisprcheap sync unlock`, then refresh.");
+        }
+        Ok(Self { client, me, key })
     }
+
+    fn decrypt(&self, change: wisprcheap_sync::protocol::Change) -> Result<HistoryEntry> {
+        let payload = change
+            .payload
+            .as_deref()
+            .ok_or_else(|| anyhow!("Synced history is missing its encrypted content."))?;
+        let value = self
+            .key
+            .decrypt_record(&self.me.user.id, KIND_HISTORY, &change.id, payload)
+            .map_err(|_| {
+                anyhow!(
+                    "Could not decrypt synced history. Check the sync key with `wisprcheap sync unlock`."
+                )
+            })?;
+        let mut entry: HistoryEntry = serde_json::from_value(value)?;
+        entry.id = Some(change.id);
+        if change.device.is_some() {
+            entry.device = change.device;
+        }
+        Ok(entry)
+    }
+}
+
+/// How long a text search goes through older and older recordings. They are encrypted, so it's done here.
+const SEARCH_TIME: std::time::Duration = std::time::Duration::from_secs(7);
+
+/// Every device's activity: the server adds up what it has, and sends only the latest recordings.
+async fn account_activity(
+    sync: &crate::config::SyncConfig,
+    file: PathBuf,
+    state: SyncState,
+    filter: ActivityFilter,
+) -> Result<Activity> {
+    const SOURCE: &str = "All synced devices, including local recordings waiting to sync.";
+    let account = Account::open(sync).await?;
+    if !account.me.capabilities.reports {
+        // An older server: download the whole history and add it up here.
+        let local = tokio::task::spawn_blocking(move || read_history(&file)).await?;
+        let entries = account_history(&account, local).await?;
+        let mut summary = Summary::new(filter);
+        entries.into_iter().for_each(|entry| summary.add(entry));
+        return Ok(summary.finish(format!(
+            "{SOURCE} Update the sync server to load them faster."
+        )));
+    }
+
+    let started = std::time::Instant::now();
+    let now = crate::history::now_local();
+    let mut params = vec![("offset", (now.offset().seconds() / 60).to_string())];
+    if let Some(zone) = now.time_zone().iana_name() {
+        params.push(("zone", zone.to_string()));
+    }
+    if let Some(since) = filter.since {
+        params.push(("from", since.to_string()));
+    }
+    let (report, waiting) = tokio::try_join!(
+        async { Ok::<_, anyhow::Error>(account.client.report(&params).await?) },
+        not_uploaded(&account, file, state, filter.since),
+    )?;
+    let mut summary = Summary::new(filter);
+    let listed = if summary.filter.errors_only {
+        report.totals.failed + report.totals.fallbacks
+    } else {
+        report.totals.recordings
+    };
+    summary.add_report(report);
+    let mut seen: HashSet<String> = HashSet::new();
+    for (id, entry) in waiting {
+        seen.insert(id);
+        summary.add(entry);
+    }
+
+    let searching = !summary.filter.query.is_empty();
+    params.push(("limit", if searching { 1000 } else { SHOWN }.to_string()));
+    if summary.filter.errors_only {
+        params.push(("attention", "true".into()));
+    }
+    let waiting_matches = summary.matches;
+    let mut source = SOURCE.to_string();
+    let mut page_params = params.clone();
+    loop {
+        let page = account.client.history(&page_params).await?;
+        for change in page.entries {
+            if seen.insert(change.id.clone()) {
+                summary.add_match(account.decrypt(change)?);
+            }
+        }
+        let Some(next) = page.next else { break };
+        if summary.matches - waiting_matches >= SHOWN {
+            summary.more = true;
+        } else if started.elapsed() > SEARCH_TIME {
+            summary.more = true;
+            let back_to = jiff::Timestamp::from_millisecond(next.before)
+                .map(|t| crate::history::to_local(t).date().to_string())
+                .unwrap_or_default();
+            source.push_str(&format!(
+                " Only searched back to {back_to}: choose a shorter period, or search this device only."
+            ));
+        }
+        if summary.more {
+            break;
+        }
+        page_params = params.clone();
+        page_params.push(("before", next.before.to_string()));
+        page_params.push(("beforeId", next.before_id));
+    }
+    if summary.more && !searching {
+        // The server knows how many there are.
+        summary.matches = waiting_matches + usize::try_from(listed).unwrap_or(usize::MAX);
+        summary.more = false;
+    }
+    Ok(summary.finish(source))
+}
+
+/// Local entries of the period that the server doesn't have, with their ids. Entries deleted from the
+/// account don't count.
+async fn not_uploaded(
+    account: &Account,
+    file: PathBuf,
+    state: SyncState,
+    since: Option<Date>,
+) -> Result<Vec<(String, HistoryEntry)>> {
+    let device_id = account.me.device.id.clone();
+    // Everything before this position was uploaded, unless the device was paired with another account.
+    let same_account = state.user_id == account.me.user.id
+        && state.device_id == device_id
+        && state.key_id == account.key.key_id()
+        && state.history_file == file.to_string_lossy();
+    let mut entries = tokio::task::spawn_blocking(move || {
+        let size = std::fs::metadata(&file).map_or(0, |m| m.len());
+        let start = if same_account && state.history_offset <= size {
+            state.history_offset
+        } else {
+            0
+        };
+        let tz = jiff::tz::TimeZone::system();
+        let mut entries = BTreeMap::new();
+        for_each_entry(&file, start, |entry| {
+            let date = crate::history::parse_timestamp(&entry.ts).map(|t| tz.to_datetime(t).date());
+            if since.is_none_or(|since| date.is_some_and(|d| d >= since)) {
+                entries.insert(history_id(&entry, &device_id), entry);
+            }
+        });
+        entries
+    })
+    .await?;
+    if !entries.is_empty() {
+        let ids: Vec<String> = entries.keys().cloned().collect();
+        for id in account.client.known(&ids).await? {
+            entries.remove(&id);
+        }
+    }
+    Ok(entries.into_iter().collect())
+}
+
+async fn account_history(account: &Account, local: Vec<HistoryEntry>) -> Result<Vec<HistoryEntry>> {
     let mut entries = BTreeMap::new();
     let mut deleted = HashSet::new();
     let mut cursor = 0;
     loop {
-        let page = client.pull(cursor, 500, false).await?;
+        let page = account.client.pull(cursor, 500, false).await?;
         for change in page.changes.into_iter().filter(|c| c.kind == KIND_HISTORY) {
             if change.deleted {
                 entries.remove(&change.id);
                 deleted.insert(change.id);
                 continue;
             }
-            let payload = change
-                .payload
-                .as_deref()
-                .ok_or_else(|| anyhow!("Synced history is missing its encrypted content."))?;
-            let value = key.decrypt_record(&me.user.id, KIND_HISTORY, &change.id, payload)
-                .map_err(|_| anyhow!("Could not decrypt synced history. Check the sync key with `wisprcheap sync unlock`."))?;
-            let mut entry: HistoryEntry = serde_json::from_value(value)?;
-            entry.id = Some(change.id.clone());
-            if change.device.is_some() {
-                entry.device = change.device;
-            }
-            deleted.remove(&change.id);
-            entries.insert(change.id, entry);
+            let id = change.id.clone();
+            deleted.remove(&id);
+            entries.insert(id, account.decrypt(change)?);
         }
         if !page.has_more {
             break;
@@ -1130,12 +1402,13 @@ async fn account_history(
         cursor = page.next_since;
     }
     // UUIDs and the sync engine's legacy IDs prevent double-counting uploads and downloaded copies.
+    let device_id = &account.me.device.id;
     for entry in local {
-        let id = history_id(&entry, &me.device.id);
+        let id = history_id(&entry, device_id);
         if deleted.contains(&id) {
             continue;
         }
-        if entry.device.as_deref().is_none_or(|id| id == me.device.id) {
+        if entry.device.as_ref().is_none_or(|id| id == device_id) {
             entries.insert(id, entry);
         } else {
             entries.entry(id).or_insert(entry);
@@ -1157,6 +1430,43 @@ pub async fn request(args: ConfigArgs, request: Request) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn activity(
+        entries: &[HistoryEntry],
+        query: &str,
+        errors_only: bool,
+        days: Option<u32>,
+        scope: ActivityScope,
+        device_id: Option<&str>,
+    ) -> Activity {
+        let filter = ActivityFilter::new(query, errors_only, days, scope, device_id);
+        let mut summary = Summary::new(filter);
+        entries.iter().cloned().for_each(|entry| summary.add(entry));
+        summary.finish(String::new())
+    }
+
+    #[test]
+    fn long_histories_list_the_latest_entries_only() {
+        let now = jiff::Timestamp::now();
+        let entries: Vec<_> = (0..1000)
+            // out of order
+            .map(|i| (i * 7) % 1000)
+            .map(|age| HistoryEntry {
+                ts: crate::history::iso_timestamp(now - jiff::SignedDuration::from_secs(age)),
+                words: 1,
+                transcription: crate::history::TranscriptionInfo {
+                    ms: age as u64 + 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let data = activity(&entries, "", false, None, ActivityScope::AllDevices, None);
+        assert_eq!((data.matches, data.entries.len()), (1000, SHOWN));
+        assert_eq!((data.totals.median_ms, data.totals.p95_ms), (500, 950));
+        let ages: Vec<u64> = data.entries.iter().map(|e| e.transcription.ms).collect();
+        assert_eq!(ages, (1..=SHOWN as u64).collect::<Vec<_>>());
+    }
 
     #[test]
     fn choices_are_values_the_config_accepts() {
@@ -1237,7 +1547,9 @@ mod tests {
     #[test]
     fn activity_includes_failures_unknown_prices_and_stage_latency() {
         let mut success = HistoryEntry {
-            ts: crate::history::now_local().strftime("%Y-%m-%dT%H:%M:%S%.f%:z").to_string(),
+            ts: crate::history::now_local()
+                .strftime("%Y-%m-%dT%H:%M:%S%.f%:z")
+                .to_string(),
             words: 20,
             duration_sec: 6.0,
             ..Default::default()
@@ -1267,7 +1579,9 @@ mod tests {
     #[test]
     fn device_scope_filters_every_summary_and_history_before_search() {
         let mut local = HistoryEntry {
-            ts: crate::history::now_local().strftime("%Y-%m-%dT%H:%M:%S%.f%:z").to_string(),
+            ts: crate::history::now_local()
+                .strftime("%Y-%m-%dT%H:%M:%S%.f%:z")
+                .to_string(),
             words: 10,
             duration_sec: 60.0,
             ..Default::default()

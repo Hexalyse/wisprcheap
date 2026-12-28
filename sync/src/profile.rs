@@ -96,9 +96,7 @@ pub fn is_inherit(v: &Value) -> bool {
 pub fn value_matches(ty: ValueType, value: &Value) -> bool {
     match ty {
         Str => value.is_string(),
-        StrList => value
-            .as_array()
-            .is_some_and(|a| a.iter().all(Value::is_string)),
+        StrList => value.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
         Int => value.is_i64() || value.is_u64(),
         Bool => value.is_boolean(),
         NullableStr => value.is_string() || value.is_null(),

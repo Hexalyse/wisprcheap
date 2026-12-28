@@ -26,7 +26,10 @@ fn assignment(name: &str, value: &str) -> Result<String> {
     } else if !value.contains('\'') {
         format!("{name}='{value}'")
     } else {
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$");
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$");
         format!("{name}=\"{escaped}\"")
     })
 }
@@ -66,7 +69,11 @@ pub fn set_in_text(text: &str, name: &str, value: &str) -> Result<String> {
     // Check that it reads back, and that nothing else changed.
     let before = parse(text).unwrap_or_default();
     let after = parse(&out).map_err(|e| anyhow!("the edit breaks the file: {e}"))?;
-    let got = after.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+    let got = after
+        .iter()
+        .rev()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str());
     if got != Some(value) {
         bail!("{name} doesn't read back as expected");
     }
@@ -86,12 +93,14 @@ pub fn set_var(file: &Path, name: &str, value: &str) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => bail!("can't read {}: {e}", file.display()),
     };
-    let updated = set_in_text(&text, name, value).map_err(|e| anyhow!("{}: {e}", file.display()))?;
+    let updated =
+        set_in_text(&text, name, value).map_err(|e| anyhow!("{}: {e}", file.display()))?;
     if updated == text {
         crate::private_file::protect(file)?;
         return Ok(());
     }
-    crate::private_file::write(file, updated).map_err(|e| anyhow!("can't write {}: {e}", file.display()))?;
+    crate::private_file::write(file, updated)
+        .map_err(|e| anyhow!("can't write {}: {e}", file.display()))?;
     Ok(())
 }
 
@@ -118,7 +127,10 @@ mod tests {
             format!("{text}WISPRCHEAP_POLISH_API_KEY=gsk_1\n")
         );
         assert_eq!(set_in_text("", "A", "b").unwrap(), "A=b\n");
-        assert_eq!(set_in_text("X=1\r\nA=a\r\nA=dup", "A", "c").unwrap(), "X=1\r\nA=c\r\n");
+        assert_eq!(
+            set_in_text("X=1\r\nA=a\r\nA=dup", "A", "c").unwrap(),
+            "X=1\r\nA=c\r\n"
+        );
         assert_eq!(set_in_text("X=1", "A", "c").unwrap(), "X=1\nA=c\n");
     }
 
@@ -127,7 +139,10 @@ mod tests {
         let out = set_in_text("", "K", "a b#c").unwrap();
         assert_eq!(out, "K='a b#c'\n");
         let out = set_in_text("", "K", "it's $HOME").unwrap();
-        assert_eq!(parse(&out).unwrap(), vec![("K".to_string(), "it's $HOME".to_string())]);
+        assert_eq!(
+            parse(&out).unwrap(),
+            vec![("K".to_string(), "it's $HOME".to_string())]
+        );
         assert!(set_in_text("", "K", "two\nlines").is_err());
     }
 }

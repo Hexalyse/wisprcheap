@@ -113,8 +113,9 @@ The top of the menu shows dictation status. Activity, costs and sync controls ar
 
 - **Left-click** (Windows) or **Open WisprCheap** opens the companion. Closing it exits the companion process; dictation keeps running.
 - **Copy last dictation** puts the last polished text back on the clipboard.
-- **Retry last failed** re-sends the last recording whose transcription failed (e.g. network or quota error).
-  The result goes to the clipboard, since focus is on the tray at that moment.
+- **Retry last failed** re-sends the last recording that failed (e.g. network or quota error), dictation or command.
+  A command applies to the text that was selected then. The result goes to the clipboard, since focus is on the
+  tray at that moment.
 - **Translate dictation** (only shown when `translation.pairs` is set): pick a pair, or Off. The choice is remembered.
 - **Add clipboard to dictionary** adds the copied word or phrase to `config.yaml`.
 - **Pause dictation** ignores the shortcuts until you resume.
@@ -193,14 +194,16 @@ unless `translation.model` is set (e.g. `gpt-6-sol` with `reasoningEffort: low` 
 | Ctrl+Win + another key (Left, D...)      | The recording is cancelled and the system shortcut works as usual |
 | Escape while recording                   | The recording is cancelled, however it was started (hands-free, Omarchy's keys), and the Escape doesn't reach the app (Windows; Hyprland with the [Omarchy integration](#omarchy)). `hotkey.escapeCancels: false` turns it off |
 | A single short tap                       | Low beep, nothing is sent                                      |
-| Transcription fails                      | Error buzz. The audio is kept in `recordings/` and can be retried from the tray |
-| Polish fails or times out                | The raw transcript is pasted instead                           |
+| Transcription or a command fails         | Temporary errors are retried first. Then: error buzz, the audio is kept in `recordings/` and can be retried from the tray |
+| The microphone stops while recording     | What you said until then is processed, with a notification     |
+| Polish fails, times out or is cut off    | The raw transcript is pasted instead                           |
 
 Pasting waits until you've released the hotkey, so Win+V (clipboard history) is never triggered by accident.
 
-Command mode and the add-word shortcut read the selection with a simulated **Ctrl+C** after you release the keys.
-Two consequences: in a terminal with nothing selected, Ctrl+C interrupts the running program; and some editors
-(VS Code...) copy the whole current line when nothing is selected, which command mode then treats as the selection.
+Command mode and the add-word shortcut read the selection with a simulated **Ctrl+C** after you release the keys
+(terminals get their own copy shortcut, so the running program isn't interrupted). Two consequences: in a terminal
+that isn't recognized, such as the one inside VS Code, Ctrl+C with nothing selected interrupts the running program (add
+separate terminal apps to `output.terminalApps`); and some editors (VS Code...) copy the whole current line when nothing is selected, which command mode then treats as the selection.
 
 ### Command mode model
 
@@ -229,7 +232,7 @@ List prices, December 2026. At about 140 words per minute, **10,000 words is abo
 | **Total (default)**           |                                | **~$0.31**       |
 
 Command mode is billed per command: about $0.0002 with gpt-6-luna, $0.003-0.005 with gpt-6-sol (low).
-`wisprcheap stats` shows your real numbers based on the history file. The companion's Overview and History pages let you switch between **Current device** and **All devices** for the selected period. All-device history is loaded from sync on demand, including when `sync.history` is `upload`, and merged with local recordings without double-counting.
+`wisprcheap stats` shows your real numbers based on the history file. The companion's Overview and History pages let you switch between **Current device** and **All devices** for the selected period. For all devices, the sync server adds up the totals and sends only the latest recordings, including when `sync.history` is `upload`; local recordings waiting to sync are added without double-counting. Texts are encrypted, so searching them goes back through the history on this computer, for a few seconds at most. Until the sync server is updated to a version that supports this, the whole history is downloaded each time.
 
 Models missing from the built-in price table (or with other prices) can be listed in `config.yaml`:
 

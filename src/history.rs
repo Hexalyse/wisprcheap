@@ -1,9 +1,8 @@
-//! Dictation history (`history.jsonl`), monthly totals and saved failed audio.
+//! Dictation history (`history.jsonl`), and saved failed audio.
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
@@ -99,14 +98,6 @@ where
     Option::<T>::deserialize(d).map(Some)
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct MonthTotals {
-    pub month: String,
-    pub cost_usd: f64,
-    pub words: usize,
-    pub entries: usize,
-}
-
 pub fn count_words(text: &str) -> usize {
     text.split_whitespace().count()
 }
@@ -145,44 +136,22 @@ pub fn entry_month(entry: &HistoryEntry) -> Option<String> {
     parse_timestamp(&entry.ts).map(|t| month_key(&to_local(t)))
 }
 
-/// Totals for one month. Failed transcriptions have no cost and are skipped by construction.
-pub fn totals_for(entries: &[HistoryEntry], month: &str) -> MonthTotals {
-    let mut totals = MonthTotals {
-        month: month.to_string(),
-        ..Default::default()
-    };
-    for e in entries {
-        if entry_month(e).as_deref() != Some(month) {
-            continue;
-        }
-        totals.cost_usd += e.cost_usd.total.or(e.cost_usd.transcription).unwrap_or(0.0);
-        totals.words += e.words;
-        if e.error.is_none() && e.words > 0 {
-            totals.entries += 1;
-        }
-    }
-    totals
-}
-
 pub struct History {
     file: PathBuf,
     audio_dir: PathBuf,
     enabled: bool,
     save_failed_audio: bool,
-    month: Mutex<MonthTotals>,
 }
 
 impl History {
     pub fn new(opts: &HistoryConfig, base_dir: &Path) -> Self {
         let file = crate::paths::resolve(base_dir, &opts.path);
         let audio_dir = crate::paths::resolve(base_dir, &opts.failed_audio_dir);
-        let month = totals_for(&read_history(&file), &month_key(&now_local()));
         Self {
             file,
             audio_dir,
             enabled: opts.enabled,
             save_failed_audio: opts.save_failed_audio,
-            month: Mutex::new(month),
         }
     }
 
@@ -190,28 +159,7 @@ impl History {
         &self.file
     }
 
-    /// Running totals for the current month (from the file at startup, then updated on each append).
-    pub fn current_month(&self) -> MonthTotals {
-        let mut month = self.month.lock().unwrap();
-        let key = month_key(&now_local());
-        if month.month != key {
-            *month = MonthTotals {
-                month: key,
-                ..Default::default()
-            };
-        }
-        month.clone()
-    }
-
     pub fn append(&self, entry: &HistoryEntry) {
-        let current = self.current_month();
-        let added = totals_for(std::slice::from_ref(entry), &current.month);
-        {
-            let mut month = self.month.lock().unwrap();
-            month.cost_usd += added.cost_usd;
-            month.words += added.words;
-            month.entries += added.entries;
-        }
         if !self.enabled {
             return;
         }
@@ -249,59 +197,52 @@ impl History {
     }
 }
 
-pub fn read_history(file: &Path) -> Vec<HistoryEntry> {
-    let Ok(content) = fs::read_to_string(file) else {
-        return Vec::new();
+/// Call `f` with every entry of the file from byte `start`, oldest first, one line in memory at a time.
+pub fn for_each_entry(file: &Path, start: u64, mut f: impl FnMut(HistoryEntry)) {
+    let Ok(mut file) = fs::File::open(file) else {
+        return;
     };
-    content
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    for line in BufReader::new(file).split(b'\n') {
+        let Ok(line) = line else { break };
+        if let Ok(entry) = serde_json::from_slice(&line) {
+            f(entry);
+        }
+    }
+}
+
+pub fn read_history(file: &Path) -> Vec<HistoryEntry> {
+    let mut entries = Vec::new();
+    for_each_entry(file, 0, |e| entries.push(e));
+    entries
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn entry(
-        ts: ZonedDateTime,
-        total: Option<f64>,
-        words: usize,
-        error: Option<&str>,
-    ) -> HistoryEntry {
-        HistoryEntry {
-            ts: iso_timestamp(ts.timestamp()),
-            cost_usd: Costs {
-                transcription: total,
-                polish: None,
-                total,
-            },
-            words,
-            error: error.map(String::from),
+    #[test]
+    fn months_use_local_time() {
+        let just_after_midnight = jiff::civil::date(2026, 9, 1)
+            .at(0, 30, 0, 0)
+            .to_zoned_datetime(TimeZone::system())
+            .unwrap();
+        let entry = HistoryEntry {
+            ts: iso_timestamp(just_after_midnight.timestamp()),
             ..Default::default()
-        }
+        };
+        assert_eq!(entry_month(&entry).as_deref(), Some("2026-09"));
     }
 
     #[test]
-    fn month_totals_use_local_time() {
-        let at = |m, d, h, min| {
-            jiff::civil::date(2026, m, d).at(h, min, 0, 0).to_zoned_datetime(TimeZone::system()).unwrap()
-        };
-        let month = month_key(&at(9, 15, 0, 0));
-        let totals = totals_for(
-            &[
-                entry(at(9, 1, 0, 30), Some(0.01), 10, None),
-                entry(at(9, 20, 0, 0), Some(0.02), 5, None),
-                entry(at(9, 21, 0, 0), None, 0, Some("HTTP 500")),
-                entry(at(10, 1, 0, 0), Some(1.0), 100, None),
-            ],
-            &month,
-        );
-        assert_eq!(month, "2026-09");
-        assert_eq!((totals.cost_usd * 100.0).round() / 100.0, 0.03);
-        assert_eq!(totals.words, 15);
-        assert_eq!(totals.entries, 2);
+    fn unreadable_lines_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("history.jsonl");
+        fs::write(&file, b"{\"raw\":\"a\"}\r\n\n{oops\n\xff\n{\"raw\":\"b\"}").unwrap();
+        let raws: Vec<String> = read_history(&file).into_iter().map(|e| e.raw).collect();
+        assert_eq!(raws, ["a", "b"]);
     }
 
     #[test]

@@ -101,10 +101,18 @@ fn serve(config: Config) -> Result<()> {
         if std::env::var("WCS_BACKUP_DAILY").is_ok_and(|v| v == "1") {
             let s = state.clone();
             tokio::spawn(async move {
+                use wisprcheap_server::maintenance::{backup, until_daily_backup};
+                let dir = s.config.data_dir.join("backups");
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(86_400)).await;
-                    if let Err(e) = s.blocking(|s| wisprcheap_server::maintenance::backup(&s.db, &s.config.data_dir.join("backups"))).await.and_then(|r| r) {
+                    tokio::time::sleep(until_daily_backup(&dir)).await;
+                    let target = dir.clone();
+                    let done = s.blocking(move |s| backup(&s.db, &target)).await.and_then(|r| r);
+                    // Never spin: after a failure, or if the new file's date can't be read, wait an hour.
+                    if let Err(e) = &done {
                         tracing::error!("daily backup failed: {e:#}");
+                    }
+                    if done.is_err() || until_daily_backup(&dir).is_zero() {
+                        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                     }
                 }
             });

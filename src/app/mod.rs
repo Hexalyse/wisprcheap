@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::config::{ConfigArgs, LoadedConfig, ensure_config_file, load_config};
-use crate::hotkey::{CancelReason, HotkeyEvent, Mode, PushToTalk, State, keys};
+use crate::hotkey::{CancelReason, HotkeyEvent, KeyCode, Mode, Output, PushToTalk, State, keys};
 use crate::instance::{AcquireError, Instance, Request, acquire_instance};
 use crate::keyboard::{Hook, KeyEvent};
 use crate::overlay::Feedback;
@@ -37,13 +37,20 @@ pub struct RunOptions {
 }
 
 pub enum AppMsg {
-    Key(KeyEvent),
+    /// The time is when it happened: this queue may lag behind.
+    Key(KeyEvent, Instant),
+    /// Check that the shortcut keys we think are held really are.
+    KeyCheck,
+    /// The first check of a key, just after it was pressed.
+    KeyConfirm,
     TapTimeout(u64),
     Tray(TrayAction),
     Pipe(Request),
     ScheduleReload,
     ReloadTimer(u64),
     MaxDuration(u64),
+    /// The microphone stopped working during this recording (its `max_gen`).
+    MicFailed(u64, String),
     StopNow {
         keep: bool,
         mode: Mode,
@@ -205,7 +212,7 @@ pub async fn run(
     }
 
     let (key_tx, key_rx) = mpsc::unbounded_channel::<KeyEvent>();
-    spawn_forward(key_rx, app_tx.clone(), AppMsg::Key);
+    spawn_forward(key_rx, app_tx.clone(), |ev| AppMsg::Key(ev, Instant::now()));
     let hook = match Hook::start(key_tx) {
         Ok(h) => Some(h),
         Err(e) => {
@@ -229,6 +236,7 @@ pub async fn run(
         reload_pending: false,
         reload_gen: 0,
         max_gen: 0,
+        key_check_pending: false,
         ready: false,
         hook,
         watcher: None,
@@ -258,6 +266,7 @@ struct Actor {
     reload_pending: bool,
     reload_gen: u64,
     max_gen: u64,
+    key_check_pending: bool,
     ready: bool,
     hook: Option<Hook>,
     watcher: Option<notify::RecommendedWatcher>,
@@ -267,24 +276,37 @@ struct Actor {
 impl Actor {
     async fn handle(&mut self, msg: AppMsg) {
         match msg {
-            AppMsg::Key(ev) => {
+            AppMsg::Key(ev, at) => {
+                if ev.down {
+                    self.check_held_keys(Some(ev.code));
+                }
                 let out = {
                     let mut h = self.shared.hotkey.lock().unwrap();
                     if ev.down {
-                        h.key_down(ev.code)
+                        h.key_down_at(ev.code, at)
                     } else {
-                        h.key_up(ev.code)
+                        h.key_up_at(ev.code, at)
                     }
                 };
-                if let Some((generation, delay)) = out.arm_tap_timer {
-                    send_later(&self.app_tx, delay, AppMsg::TapTimeout(generation));
+                self.on_hotkey_output(out);
+                if cfg!(windows)
+                    && ev.down
+                    && self.shared.hotkey.lock().unwrap().is_unconfirmed(ev.code)
+                {
+                    // Only a key the system saw down can be found released later. A quick press would
+                    // already be over at the first regular check.
+                    send_later(&self.app_tx, Duration::from_millis(30), AppMsg::KeyConfirm);
                 }
-                for event in out.events {
-                    self.on_hotkey(event);
-                }
+                self.arm_key_check();
                 if ev.down && ev.code == keys::ESCAPE {
                     self.escape_pressed();
                 }
+            }
+            AppMsg::KeyConfirm => self.check_held_keys(None),
+            AppMsg::KeyCheck => {
+                self.key_check_pending = false;
+                self.check_held_keys(None);
+                self.arm_key_check();
             }
             AppMsg::TapTimeout(generation) => {
                 let events = self.shared.hotkey.lock().unwrap().tap_timeout(generation);
@@ -324,13 +346,25 @@ impl Actor {
                     self.stop_recording(true, mode);
                 }
             }
+            AppMsg::MicFailed(generation, message) => {
+                if generation == self.max_gen && self.recorder.is_recording() {
+                    error!("The microphone stopped working: {message}");
+                    self.shared.notify_error(
+                        "Microphone stopped",
+                        &format!("{message}\nWhat you said until then is being processed."),
+                    );
+                    self.shared.hotkey.lock().unwrap().reset();
+                    let mode = self.shared.status.lock().unwrap().recording_mode;
+                    self.stop_recording(true, mode);
+                }
+            }
             AppMsg::StopNow { keep, mode } => self.stop_now(keep, mode),
             AppMsg::Stopped { pcm, keep, mode } => {
                 self.stopping = false;
                 if keep {
                     let pcm = Arc::new(pcm);
                     self.shared.enqueue(match mode {
-                        Mode::Command => Job::Command { pcm },
+                        Mode::Command => Job::Command { pcm, retry: None },
                         Mode::Dictation => Job::Dictation { pcm, retry: false },
                     });
                 }
@@ -356,6 +390,42 @@ impl Actor {
         if wanted != self.escape_captured {
             self.escape_captured = wanted;
             tokio::task::block_in_place(|| crate::keyboard::capture_escape(wanted));
+        }
+    }
+
+    /// Release the keys whose release never reached us. `pressing`: the key being pressed, whose state
+    /// may not be up to date yet.
+    fn check_held_keys(&mut self, pressing: Option<KeyCode>) {
+        let out = self
+            .shared
+            .hotkey
+            .lock()
+            .unwrap()
+            .check_held(Instant::now(), |code| {
+                (Some(code) != pressing)
+                    .then(|| crate::keyboard::is_down(code))
+                    .flatten()
+            });
+        self.on_hotkey_output(out);
+    }
+
+    /// Keep checking while a shortcut key is held (where the system can tell, see `keyboard::is_down`).
+    fn arm_key_check(&mut self) {
+        if cfg!(windows)
+            && !self.key_check_pending
+            && self.shared.hotkey.lock().unwrap().is_any_hotkey_key_down()
+        {
+            self.key_check_pending = true;
+            send_later(&self.app_tx, Duration::from_millis(500), AppMsg::KeyCheck);
+        }
+    }
+
+    fn on_hotkey_output(&mut self, out: Output) {
+        if let Some((generation, delay)) = out.arm_tap_timer {
+            send_later(&self.app_tx, delay, AppMsg::TapTimeout(generation));
+        }
+        for event in out.events {
+            self.on_hotkey(event);
         }
     }
 
@@ -398,7 +468,13 @@ impl Actor {
         if self.recorder.is_recording() {
             return;
         }
-        if let Err(e) = tokio::task::block_in_place(|| self.recorder.start()) {
+        self.max_gen += 1;
+        let generation = self.max_gen;
+        let tx = self.app_tx.clone();
+        let on_failure = move |message| {
+            let _ = tx.send(AppMsg::MicFailed(generation, message));
+        };
+        if let Err(e) = tokio::task::block_in_place(|| self.recorder.start(on_failure)) {
             self.shared.hotkey.lock().unwrap().reset();
             self.shared.play(Cue::Error);
             self.shared.overlay_feedback(Feedback::Error);
@@ -419,12 +495,11 @@ impl Actor {
             Cue::Start
         });
         self.shared.update_status();
-        self.max_gen += 1;
         let max = self.shared.pipeline().config.recording.max_duration_sec;
         send_later(
             &self.app_tx,
             Duration::from_secs_f64(max),
-            AppMsg::MaxDuration(self.max_gen),
+            AppMsg::MaxDuration(generation),
         );
     }
 
@@ -859,9 +934,15 @@ impl Actor {
             "Retrying the recording from {}...",
             failed.ts.strftime("%-I:%M:%S %p")
         );
-        self.shared.enqueue(Job::Dictation {
-            pcm: failed.pcm,
-            retry: true,
+        self.shared.enqueue(match failed.command {
+            Some(context) => Job::Command {
+                pcm: failed.pcm,
+                retry: Some(context),
+            },
+            None => Job::Dictation {
+                pcm: failed.pcm,
+                retry: true,
+            },
         });
     }
 

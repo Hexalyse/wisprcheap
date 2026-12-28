@@ -36,9 +36,18 @@ impl Row {
     pub fn llm(&self) -> f64 {
         self.cost_llm.or(self.stats.cost_llm).unwrap_or(0.0)
     }
+    /// Device estimate when it has one (it knows the user's price overrides), else the server price:
+    /// (transcription, LLM, total).
+    pub fn estimates(&self) -> (Option<f64>, Option<f64>, f64) {
+        let stt = self.stats.cost_stt.or(self.cost_stt);
+        let llm = self.stats.cost_llm.or(self.cost_llm);
+        let known = stt.unwrap_or(0.0) + llm.unwrap_or(0.0);
+        (stt, llm, self.stats.cost_total.unwrap_or(0.0).max(known))
+    }
     pub fn unknown_price(&self) -> bool {
-        (self.cost_stt.is_none() && self.stats.cost_stt.is_none())
-            || (self.stats.llm_model.is_some() && self.cost_llm.is_none() && self.stats.cost_llm.is_none())
+        self.stats.status != STATUS_FAILED
+            && ((self.cost_stt.is_none() && self.stats.cost_stt.is_none())
+                || (self.stats.llm_model.is_some() && self.cost_llm.is_none() && self.stats.cost_llm.is_none()))
     }
 }
 
@@ -54,14 +63,15 @@ pub fn index_history(conn: &Connection, user_id: &str, id: &str, stats: &History
         cost_llm: llm,
         cost_total: total,
     };
+    let (est_stt, est_llm, est_total) = row.estimates();
     conn.execute(
         "UPDATE history_stats SET timestamp_ms=?3, ts=?4, mode=?5, status=?6, provider=?7, stt_model=?8, llm_model=?9, \
          words=?10, duration_sec=?11, stt_ms=?12, llm_ms=?13, resolved_stt=?14, resolved_llm=?15, resolved_total=?16, unknown_price=?17, \
-         cost_stt=?18, cost_llm=?19, cost_total=?20 WHERE user_id=?1 AND entry_id=?2",
+         cost_stt=?18, cost_llm=?19, cost_total=?20, est_stt=?21, est_llm=?22, est_total=?23, fallback=?24 WHERE user_id=?1 AND entry_id=?2",
         params![user_id, id, timestamp.as_millisecond(), crate::util::iso_ms(timestamp),
             stats.mode, stats.status, stats.stt_provider, stats.stt_model, stats.llm_model,
             stats.words.min(i64::MAX as u64) as i64, stats.duration_sec, stats.stt_ms.min(i64::MAX as u64) as i64, stats.llm_ms.map(|v| v.min(i64::MAX as u64) as i64), row.stt(), row.llm(), row.total(), row.unknown_price() as i64,
-            stt, llm, total],
+            stt, llm, total, est_stt, est_llm, est_total, stats.is_fallback() as i64],
     )?;
     Ok(())
 }
@@ -197,6 +207,7 @@ mod tests {
                 cost_stt: total,
                 cost_llm: None,
                 cost_total: total,
+                llm_failed: None,
             },
             cost_total: None,
             cost_stt: None,

@@ -28,9 +28,12 @@ fn generate() -> Value {
         ("secret", "openai".to_string(), json!("sk-test-1234567890")),
         ("dict", dk.blind_id("dict", "pnpm"), json!({ "term": "pnpm", "soundsLike": ["p n p m", "pee npm"] })),
         ("pair", dk.blind_id("pair", "auto>en"), json!({ "from": null, "to": "en" })),
-        ("history", "0f8fad5b-d9cb-469f-a165-70867728950e".to_string(),
+        (
+            "history",
+            "0f8fad5b-d9cb-469f-a165-70867728950e".to_string(),
             json!({ "id": "0f8fad5b-d9cb-469f-a165-70867728950e", "ts": "2026-09-29T12:34:56.789Z",
-                    "text": "Déjà vu — ✓", "words": 3 })),
+                    "text": "Déjà vu — ✓", "words": 3 }),
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -72,11 +75,18 @@ fn vectors() {
         let text = serde_json::to_string_pretty(&generate()).unwrap() + "\n";
         std::fs::write(PATH, text).unwrap();
     }
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(PATH).expect("run with WISPRCHEAP_WRITE_VECTORS=1 once")).unwrap();
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(PATH).expect("run with WISPRCHEAP_WRITE_VECTORS=1 once"))
+            .unwrap();
 
     for k in v["kdf"].as_array().unwrap() {
         let params: KdfParams = serde_json::from_value(k["params"].clone()).unwrap();
-        let key = derive_passphrase_key(k["passphrase"].as_str().unwrap(), &unb64(k["salt"].as_str().unwrap()).unwrap(), &params).unwrap();
+        let key = derive_passphrase_key(
+            k["passphrase"].as_str().unwrap(),
+            &unb64(k["salt"].as_str().unwrap()).unwrap(),
+            &params,
+        )
+        .unwrap();
         assert_eq!(b64(&key), k["key"].as_str().unwrap());
     }
 
@@ -103,7 +113,8 @@ fn vectors() {
         assert_eq!(dk.blind_id(b["kind"].as_str().unwrap(), b["key"].as_str().unwrap()), b["id"].as_str().unwrap());
     }
 
-    let sorted: Vec<Hlc> = v["hlc"]["sorted"].as_array().unwrap().iter().map(|s| Hlc::parse(s.as_str().unwrap()).unwrap()).collect();
+    let sorted: Vec<Hlc> =
+        v["hlc"]["sorted"].as_array().unwrap().iter().map(|s| Hlc::parse(s.as_str().unwrap()).unwrap()).collect();
     assert!(sorted.windows(2).all(|w| w[0] < w[1] && w[0].to_string() < w[1].to_string()));
     for bad in v["hlc"]["invalid"].as_array().unwrap() {
         assert!(Hlc::parse(bad.as_str().unwrap()).is_none(), "{bad}");

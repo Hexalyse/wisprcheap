@@ -55,7 +55,8 @@ impl AppState {
             // Keep the permit even if the request is cancelled: blocking work continues running.
             let _permit = permit;
             job()
-        }).await?)
+        })
+        .await?)
     }
 
     /// SQLite and filesystem work must not block Tokio's network workers.
@@ -132,11 +133,19 @@ mod security_tests {
         let state = AppState::new(config, db);
         let permits = state.password_slots.clone().try_acquire_many_owned(2).unwrap();
         let router = app(state.clone());
-        let response = router.clone().oneshot(Request::builder()
-            .method("POST").uri("/login")
-            .header("origin", "http://localhost:8080")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from("username=ghost&password=a+long+enough+password")).unwrap()).await.unwrap();
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/login")
+                    .header("origin", "http://localhost:8080")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("username=ghost&password=a+long+enough+password"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()["retry-after"], "1");
         let response = router.oneshot(Request::builder().uri("/readyz").body(Body::empty()).unwrap()).await.unwrap();

@@ -13,11 +13,15 @@ async fn redirects_do_not_forward_provider_secrets_or_pairing_codes() {
     let counter = received.clone();
     let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = format!("http://{}/capture", target_listener.local_addr().unwrap());
-    let target_app = Router::new().route("/capture", post(move || async move {
-        counter.fetch_add(1, Ordering::SeqCst);
-        "captured"
-    }));
-    let target_task = tokio::spawn(async move { axum::serve(target_listener, target_app).await.unwrap() });
+    let target_app = Router::new().route(
+        "/capture",
+        post(move || async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            "captured"
+        }),
+    );
+    let target_task =
+        tokio::spawn(async move { axum::serve(target_listener, target_app).await.unwrap() });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new()
@@ -25,12 +29,16 @@ async fn redirects_do_not_forward_provider_secrets_or_pairing_codes() {
             "/v1/pair",
             post({
                 let target = target.clone();
-                move || async move { (StatusCode::TEMPORARY_REDIRECT, [("location", target)]).into_response() }
+                move || async move {
+                    (StatusCode::TEMPORARY_REDIRECT, [("location", target)]).into_response()
+                }
             }),
         )
         .route(
             "/provider",
-            post(move || async move { (StatusCode::TEMPORARY_REDIRECT, [("location", target)]).into_response() }),
+            post(move || async move {
+                (StatusCode::TEMPORARY_REDIRECT, [("location", target)]).into_response()
+            }),
         );
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
@@ -75,15 +83,25 @@ async fn sync_rejects_oversized_responses_including_chunked_errors() {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 4096];
-            socket.read(&mut request).await.unwrap();
-            socket.write_all(format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n").as_bytes()).await.unwrap();
+            let _ = socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(
+                    format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
             let chunk = format!("2000\r\n{}\r\n", "x".repeat(8192));
             for _ in 0..257 {
-                if socket.write_all(chunk.as_bytes()).await.is_err() { return; }
+                if socket.write_all(chunk.as_bytes()).await.is_err() {
+                    return;
+                }
             }
             let _ = socket.write_all(b"0\r\n\r\n").await;
         });
-        let error = wisprcheap::sync::client::Client::new(&base, "wcs_test").me().await.unwrap_err();
+        let error = wisprcheap::sync::client::Client::new(&base, "wcs_test")
+            .me()
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), Some("response_too_large"));
         server.await.unwrap();
     }

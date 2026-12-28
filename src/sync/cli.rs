@@ -117,7 +117,12 @@ pub fn parse_pair_link(link: &str) -> Option<(String, String)> {
     Some((server?, code?))
 }
 
-fn keyring_request(user_id: &str, dk: &DataKey, passphrase: &str, kdf: &KdfParams) -> Result<PutKeyringRequest> {
+fn keyring_request(
+    user_id: &str,
+    dk: &DataKey,
+    passphrase: &str,
+    kdf: &KdfParams,
+) -> Result<PutKeyringRequest> {
     let salt = random_bytes::<16>();
     let pk = derive_passphrase_key(passphrase, &salt, kdf)?;
     Ok(PutKeyringRequest {
@@ -158,7 +163,12 @@ fn unlock_existing(user_id: &str, k: &Keyring, ask: Ask<'_>) -> Result<DataKey> 
 
 /// Creates the keyring (first device) or unlocks the existing one. Returns the key and whether it
 /// was created.
-async fn setup_key(client: &Client, me: &MeResponse, ask: Ask<'_>, kdf: &KdfParams) -> Result<(DataKey, bool)> {
+async fn setup_key(
+    client: &Client,
+    me: &MeResponse,
+    ask: Ask<'_>,
+    kdf: &KdfParams,
+) -> Result<(DataKey, bool)> {
     if let Some(k) = &me.keyring {
         return Ok((unlock_existing(&me.user.id, k, ask)?, false));
     }
@@ -170,7 +180,10 @@ async fn setup_key(client: &Client, me: &MeResponse, ask: Ask<'_>, kdf: &KdfPara
         Err(e) if e.code() == Some("keyring_exists") => {
             // Another device was faster.
             let me = client.me().await?;
-            let k = me.keyring.as_ref().ok_or_else(|| anyhow!("keyring disappeared"))?;
+            let k = me
+                .keyring
+                .as_ref()
+                .ok_or_else(|| anyhow!("keyring disappeared"))?;
             Ok((unlock_existing(&me.user.id, k, ask)?, false))
         }
         Err(e) => Err(e.into()),
@@ -182,14 +195,21 @@ fn load(ctx: &SyncContext) -> Result<LoadedConfig> {
 }
 
 /// Edits `sync.*` in the config file (created from the example when there's none).
-fn edit_config(loaded: &LoadedConfig, edit: impl FnOnce(&mut YamlText) -> Result<()>) -> Result<PathBuf> {
-    let _edit = crate::config::EDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+fn edit_config(
+    loaded: &LoadedConfig,
+    edit: impl FnOnce(&mut YamlText) -> Result<()>,
+) -> Result<PathBuf> {
+    let _edit = crate::config::EDIT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let file = ensure_config_file(loaded.config_path.as_deref())?;
-    let text = std::fs::read_to_string(&file).map_err(|e| anyhow!("can't read {}: {e}", file.display()))?;
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| anyhow!("can't read {}: {e}", file.display()))?;
     let mut y = YamlText::new(text.clone());
     edit(&mut y).map_err(|e| anyhow!("can't update {}: {e}", file.display()))?;
     if y.as_str() != text {
-        crate::private_file::write(&file, y.as_str()).map_err(|e| anyhow!("can't write {}: {e}", file.display()))?;
+        crate::private_file::write(&file, y.as_str())
+            .map_err(|e| anyhow!("can't write {}: {e}", file.display()))?;
     }
     Ok(file)
 }
@@ -292,7 +312,11 @@ fn connected(loaded: &LoadedConfig) -> Result<Client> {
 }
 
 /// Enters the passphrase again (or sets a new one after an encryption reset), then syncs.
-pub async fn unlock(ctx: &SyncContext, kdf: &KdfParams, ask: Ask<'_>) -> Result<Result<SyncOutcome, SyncError>> {
+pub async fn unlock(
+    ctx: &SyncContext,
+    kdf: &KdfParams,
+    ask: Ask<'_>,
+) -> Result<Result<SyncOutcome, SyncError>> {
     let loaded = load(ctx)?;
     let api = connected(&loaded)?;
     let me = api.me().await.map_err(api_error)?;
@@ -304,7 +328,9 @@ pub async fn unlock(ctx: &SyncContext, kdf: &KdfParams, ask: Ask<'_>) -> Result<
     } else {
         let (dk, _) = setup_key(&api, &me, ask, kdf).await?;
         let _lock = StateLock::acquire(&ctx.state_dir).await?;
-        edit_config(&loaded, |y| y.set(&["sync", "key"], &str_value(&dk.export())))?;
+        edit_config(&loaded, |y| {
+            y.set(&["sync", "key"], &str_value(&dk.export()))
+        })?;
     }
     Ok(sync_once(ctx).await)
 }
@@ -313,8 +339,9 @@ pub async fn unlock(ctx: &SyncContext, kdf: &KdfParams, ask: Ask<'_>) -> Result<
 pub async fn change_passphrase(ctx: &SyncContext, kdf: &KdfParams, ask: Ask<'_>) -> Result<()> {
     let loaded = load(ctx)?;
     let api = connected(&loaded)?;
-    let dk = DataKey::import(&loaded.config.sync.key)
-        .map_err(|_| anyhow!("this device has no encryption key; run `wisprcheap sync unlock` first"))?;
+    let dk = DataKey::import(&loaded.config.sync.key).map_err(|_| {
+        anyhow!("this device has no encryption key; run `wisprcheap sync unlock` first")
+    })?;
     let me = api.me().await.map_err(api_error)?;
     let Some(k) = &me.keyring else {
         bail!("the encryption was reset on the server; run `wisprcheap sync unlock`");
@@ -327,7 +354,9 @@ pub async fn change_passphrase(ctx: &SyncContext, kdf: &KdfParams, ask: Ask<'_>)
     api.put_keyring(&req, Some(k.key_version))
         .await
         .map_err(|e| match e.code() {
-            Some("version_mismatch") => anyhow!("the passphrase was changed meanwhile on another device; try again"),
+            Some("version_mismatch") => {
+                anyhow!("the passphrase was changed meanwhile on another device; try again")
+            }
             _ => anyhow!("{e}"),
         })?;
     Ok(())
@@ -339,7 +368,9 @@ pub async fn unpair(ctx: &SyncContext) -> Result<()> {
     if let Ok(api) = connected(&loaded) {
         match api.unpair().await {
             Ok(()) | Err(ApiError::Unauthorized) => {}
-            Err(e) => eprintln!("Warning: couldn't tell the server ({e}). Remove the device from the server's web page."),
+            Err(e) => eprintln!(
+                "Warning: couldn't tell the server ({e}). Remove the device from the server's web page."
+            ),
         }
     }
     let _lock = StateLock::acquire(&ctx.state_dir).await?;
@@ -360,7 +391,9 @@ pub async fn rename(ctx: &SyncContext, name: &str) -> Result<()> {
     let api = connected(&loaded)?;
     api.rename(name).await.map_err(api_error)?;
     let _lock = StateLock::acquire(&ctx.state_dir).await?;
-    edit_config(&loaded, |y| y.set(&["sync", "deviceName"], &str_value(name)))?;
+    edit_config(&loaded, |y| {
+        y.set(&["sync", "deviceName"], &str_value(name))
+    })?;
     Ok(())
 }
 
@@ -499,7 +532,10 @@ pub fn main(rest: &[String], config: &ConfigArgs) -> i32 {
         return 2;
     };
     let args = &positional[1..];
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("{e}");
@@ -581,7 +617,9 @@ async fn status(ctx: &SyncContext) -> Result<i32> {
     let loaded = load(ctx)?;
     let sc = &loaded.config.sync;
     if !sc.enabled() {
-        println!("Sync is off. Set it up with `wisprcheap sync pair <server> <code>` (see README).");
+        println!(
+            "Sync is off. Set it up with `wisprcheap sync pair <server> <code>` (see README)."
+        );
         return Ok(0);
     }
     let st = SyncState::load(&ctx.state_dir);
@@ -591,8 +629,16 @@ async fn status(ctx: &SyncContext) -> Result<i32> {
     }
     println!(
         "Device:     {} ({})",
-        if st.device_name.is_empty() { &sc.device_name } else { &st.device_name },
-        if st.device_id.is_empty() { "unknown id" } else { &st.device_id }
+        if st.device_name.is_empty() {
+            &sc.device_name
+        } else {
+            &st.device_name
+        },
+        if st.device_id.is_empty() {
+            "unknown id"
+        } else {
+            &st.device_id
+        }
     );
     println!("History:    {}", sc.history.as_str());
     let last = st
@@ -605,7 +651,10 @@ async fn status(ctx: &SyncContext) -> Result<i32> {
         println!("To send:    {} change(s)", st.outbox.len());
     }
     if !st.pending.is_empty() {
-        println!("Not applied: {} change(s) from other devices (see the log)", st.pending.len());
+        println!(
+            "Not applied: {} change(s) from other devices (see the log)",
+            st.pending.len()
+        );
     }
     let api = connected(&loaded)?;
     match api.me().await {
@@ -634,7 +683,9 @@ mod tests {
     #[test]
     fn links_and_codes() {
         assert_eq!(
-            parse_pair_link("wisprcheap://pair?server=https%3A%2F%2Fsync.example.com&code=ABCD2345"),
+            parse_pair_link(
+                "wisprcheap://pair?server=https%3A%2F%2Fsync.example.com&code=ABCD2345"
+            ),
             Some(("https://sync.example.com".into(), "ABCD2345".into()))
         );
         assert_eq!(parse_pair_link("https://x"), None);

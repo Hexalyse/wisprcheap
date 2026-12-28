@@ -1037,8 +1037,9 @@ impl App {
             entries = entries.push(text(&data.source).size(13));
             entries = entries.push(
                 text(format!(
-                    "{} matching recordings · showing the latest {}",
+                    "{}{} matching recordings · showing the latest {}",
                     data.matches,
+                    if data.more { "+" } else { "" },
                     data.entries.len()
                 ))
                 .size(13),

@@ -22,18 +22,20 @@ pub fn add_sink(sink: impl Fn(&str) + Send + Sync + 'static) {
     SINKS.write().unwrap().push(Box::new(sink));
 }
 
+fn rotate(file: &Path) {
+    let mut old = file.as_os_str().to_owned();
+    old.push(".old");
+    let _ = fs::rename(file, PathBuf::from(old));
+}
+
 /// Start writing to `file` (rotated when bigger than 1 MB) and write the session marker.
 pub fn setup(file: &Path) {
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
     }
     let _ = crate::private_file::protect(file);
-    if let Ok(meta) = fs::metadata(file)
-        && meta.len() > MAX_BYTES
-    {
-        let mut old = file.as_os_str().to_owned();
-        old.push(".old");
-        let _ = fs::rename(file, PathBuf::from(old));
+    if fs::metadata(file).is_ok_and(|meta| meta.len() > MAX_BYTES) {
+        rotate(file);
     }
     *LOG_FILE.lock().unwrap() = Some(file.to_path_buf());
     emit(
@@ -57,6 +59,11 @@ pub fn emit(text: &str, to_stderr: bool) {
         && let Ok(mut f) = crate::private_file::append(file)
     {
         let _ = writeln!(f, "{text}");
+        // A session can last for weeks.
+        if f.metadata().is_ok_and(|meta| meta.len() > MAX_BYTES) {
+            drop(f);
+            rotate(file);
+        }
     }
     if let Ok(sinks) = SINKS.read() {
         for sink in sinks.iter() {
@@ -67,7 +74,9 @@ pub fn emit(text: &str, to_stderr: bool) {
 
 /// Local time like `2:33:40 PM`.
 pub fn time() -> String {
-    jiff::ZonedDateTime::now().strftime("%-I:%M:%S %p").to_string()
+    jiff::ZonedDateTime::now()
+        .strftime("%-I:%M:%S %p")
+        .to_string()
 }
 
 /// Lines logged by the most recent session (for startup error reports).

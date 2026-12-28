@@ -70,7 +70,10 @@ mod tests {
         ];
         assert_eq!(transcription_cost_with(&o, "my-stt", 60.0, 0), Some(0.01));
         assert_eq!(transcription_cost_with(&o, "unknown", 60.0, 0), None);
-        assert_eq!(llm_cost_with(&o, "gpt-6-luna", 1_000_000, 1_000_000), Some(3.0));
+        assert_eq!(
+            llm_cost_with(&o, "gpt-6-luna", 1_000_000, 1_000_000),
+            Some(3.0)
+        );
         assert_eq!(
             llm_cost_with(&[], "gpt-6-luna", 1_000_000, 0),
             llm_cost("gpt-6-luna", 1_000_000, 0)

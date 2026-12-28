@@ -20,7 +20,10 @@ pub fn protect(path: &Path) -> Result<()> {
 }
 
 pub fn write(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     // NamedTempFile starts with mode 0600 on Unix, before any secret is written.
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(contents.as_ref())?;
@@ -69,14 +72,25 @@ mod tests {
         std::fs::write(&path, "public").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         write(&path, "secret").unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         drop(append(&path).unwrap());
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let link = dir.path().join("link");
         symlink(&path, &link).unwrap();
         write(&link, "replacement").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
-        assert!(!std::fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+        assert!(
+            !std::fs::symlink_metadata(link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }

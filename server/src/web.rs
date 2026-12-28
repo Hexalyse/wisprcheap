@@ -61,7 +61,12 @@ impl<E: Into<anyhow::Error>> From<E> for WebError {
 impl IntoResponse for WebError {
     fn into_response(self) -> Response {
         if self.0.is::<auth::PasswordWorkBusy>() {
-            return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")], "Password service is busy. Try again shortly.").into_response();
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "1")],
+                "Password service is busy. Try again shortly.",
+            )
+                .into_response();
         }
         tracing::error!("web: {:#}", self.0);
         (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
@@ -297,9 +302,9 @@ async fn login(
         })
         .await??;
     // Dummy-hash initialization also runs under the password-work budget.
-    let ok = state.password_work(move || {
-        verify_password(&f.password, stored.as_deref().unwrap_or_else(|| dummy_hash()))
-    }).await?;
+    let ok = state
+        .password_work(move || verify_password(&f.password, stored.as_deref().unwrap_or_else(|| dummy_hash())))
+        .await?;
     state
         .blocking(move |state| -> WebResult {
             let conn = state.db.lock();

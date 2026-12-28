@@ -2,16 +2,15 @@
 
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use reqwest::multipart::{Form, Part};
-use serde_json::Value;
 
 use crate::audio::{encode_wav, pcm_bytes};
 use crate::config::{
     Config, DictionaryEntry, ElevenLabsConfig, OpenAiTranscriptionConfig, Provider,
 };
 use crate::lang::canonical_language;
-use crate::llm::{client, read_error, request_error, trim_slash};
+use crate::llm::{client, send_json, trim_slash, with_retries};
 
 /// ElevenLabs Scribe v3-only parameters (`numbers_format`, `secondary_language_codes`) are rejected
 /// with `invalid_parameters` by older Scribe models (`scribe_v1`, `scribe_v2`).
@@ -89,7 +88,8 @@ impl Transcriber {
                     );
                 } else if is_scribe_v3(&opts.model)
                     && !opts.secondary_languages.is_empty()
-                    && (t.language.trim().is_empty() || t.language.trim().eq_ignore_ascii_case("auto"))
+                    && (t.language.trim().is_empty()
+                        || t.language.trim().eq_ignore_ascii_case("auto"))
                 {
                     crate::warn!(
                         "[transcribe] secondaryLanguages requires transcription.language to be set (not auto); ignored unless a translation pair sets a source language."
@@ -130,10 +130,19 @@ impl Transcriber {
     }
 
     /// `language`: spoken language for this request (overrides the config), or None to use the config.
+    /// Temporary failures are retried.
     pub async fn transcribe(&self, pcm: &[i16], language: Option<&str>) -> Result<String> {
+        with_retries("Transcription", true, || {
+            self.transcribe_once(pcm, language)
+        })
+        .await
+    }
+
+    async fn transcribe_once(&self, pcm: &[i16], language: Option<&str>) -> Result<String> {
         let lang = language.unwrap_or(&self.language).trim().to_string();
-        let primary = (!lang.is_empty() && !lang.eq_ignore_ascii_case("auto")).then_some(lang.as_str());
-        let res = match &self.backend {
+        let primary =
+            (!lang.is_empty() && !lang.eq_ignore_ascii_case("auto")).then_some(lang.as_str());
+        let json = match &self.backend {
             Backend::ElevenLabs { opts, keyterms } => {
                 // Raw 16 kHz mono s16le is accepted directly and gives lower latency than an encoded file.
                 let file = Part::bytes(pcm_bytes(pcm))
@@ -169,18 +178,12 @@ impl Transcriber {
                 for term in keyterms {
                     form = form.text("keyterms", term.clone());
                 }
-                let res = client()
+                let req = client()
                     .post(format!("{}/v1/speech-to-text", trim_slash(&opts.base_url)))
                     .timeout(self.timeout)
                     .header("xi-api-key", opts.api_key.clone().unwrap_or_default())
-                    .multipart(form)
-                    .send()
-                    .await
-                    .map_err(request_error)?;
-                if !res.status().is_success() {
-                    return Err(anyhow!("ElevenLabs: {}", read_error(res).await));
-                }
-                res
+                    .multipart(form);
+                send_json("ElevenLabs", req).await?
             }
             Backend::OpenAi { opts, prompt } => {
                 let file = Part::bytes(encode_wav(pcm))
@@ -197,24 +200,17 @@ impl Transcriber {
                 if !prompt.is_empty() {
                     form = form.text("prompt", prompt.clone());
                 }
-                let res = client()
+                let req = client()
                     .post(format!(
                         "{}/audio/transcriptions",
                         trim_slash(&opts.base_url)
                     ))
                     .timeout(self.timeout)
                     .bearer_auth(opts.api_key.clone().unwrap_or_default())
-                    .multipart(form)
-                    .send()
-                    .await
-                    .map_err(request_error)?;
-                if !res.status().is_success() {
-                    return Err(anyhow!("OpenAI transcription: {}", read_error(res).await));
-                }
-                res
+                    .multipart(form);
+                send_json("OpenAI transcription", req).await?
             }
         };
-        let json: Value = res.json().await.map_err(request_error)?;
         Ok(json["text"].as_str().unwrap_or_default().trim().to_string())
     }
 }
@@ -287,7 +283,10 @@ mod tests {
         config.transcription.elevenlabs.base_url = format!("http://{addr}");
         config.transcription.elevenlabs.api_key = Some("test-key".into());
         let transcriber = Transcriber::new(&config, dict);
-        let text = transcriber.transcribe(&[0i16; 160], lang_override).await.unwrap();
+        let text = transcriber
+            .transcribe(&[0i16; 160], lang_override)
+            .await
+            .unwrap();
         assert_eq!(text, "ok");
         server.abort();
         captured.lock().unwrap().clone()

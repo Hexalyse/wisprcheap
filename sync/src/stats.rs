@@ -40,6 +40,9 @@ pub struct HistoryStats {
     pub cost_llm: Option<f64>,
     #[serde(default)]
     pub cost_total: Option<f64>,
+    /// The LLM call failed. Absent in entries of older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_failed: Option<bool>,
 }
 
 impl HistoryStats {
@@ -75,7 +78,16 @@ impl HistoryStats {
             cost_stt: cost.and_then(|c| c.get("transcription")).and_then(Value::as_f64),
             cost_llm: cost.and_then(|c| c.get("polish")).and_then(Value::as_f64),
             cost_total: cost.and_then(|c| c.get("total")).and_then(Value::as_f64),
+            llm_failed: polish.map(|p| p.get("error").is_some_and(|e| !e.is_null())),
         })
+    }
+
+    /// The text was delivered without cleanup because the LLM call failed. Entries of older clients don't
+    /// say so, but a failed call has no token counts.
+    pub fn is_fallback(&self) -> bool {
+        self.status != STATUS_FAILED
+            && self.llm_model.is_some()
+            && self.llm_failed.unwrap_or(self.input_tokens.saturating_add(self.output_tokens) == 0)
     }
 
     /// Sanity checks applied by the server before storing uploaded statistics.
@@ -114,8 +126,12 @@ impl HistoryStats {
     }
 
     /// Costs recomputed with the current price table: (transcription, LLM, total).
+    /// A failed transcription isn't billed, so it has none.
     pub fn recomputed_costs(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
-        let stt = transcription_cost(&self.stt_model, self.duration_sec, self.keyterms as usize);
+        let transcribed = self.status != STATUS_FAILED || self.llm_model.is_some() || self.cost_stt.is_some();
+        let stt = transcribed
+            .then(|| transcription_cost(&self.stt_model, self.duration_sec, self.keyterms as usize))
+            .flatten();
         let llm = self
             .llm_model
             .as_deref()
@@ -156,5 +172,27 @@ mod tests {
         let f = HistoryStats::from_entry(&failed).unwrap();
         assert_eq!((f.status.as_str(), f.mode.as_str()), ("failed", "command"));
         assert_eq!(f.recomputed_costs(), (None, None, None));
+
+        // The model has a price, but only a transcription that worked is billed.
+        let mut f = HistoryStats { status: STATUS_FAILED.into(), llm_model: None, cost_stt: None, ..s };
+        assert_eq!(f.recomputed_costs(), (None, None, None));
+        f.llm_model = Some("gpt-6-luna".into()); // a command that failed afterwards
+        assert!(f.recomputed_costs().0.is_some());
+    }
+
+    #[test]
+    fn fallbacks() {
+        let entry = |polish: Value| {
+            HistoryStats::from_entry(&serde_json::json!({"ts": "2026-09-29T12:34:56.789Z", "words": 3,
+                "transcription": {"provider": "openai", "model": "x"}, "polish": polish}))
+            .unwrap()
+        };
+        assert!(!entry(Value::Null).is_fallback());
+        assert!(entry(serde_json::json!({"model": "m", "error": "HTTP 500"})).is_fallback());
+        // No usage reported by the provider, but the call succeeded.
+        let mut unmetered = entry(serde_json::json!({"model": "m", "inputTokens": 0, "outputTokens": 0}));
+        assert!(!unmetered.is_fallback());
+        unmetered.llm_failed = None; // an older client
+        assert!(unmetered.is_fallback());
     }
 }

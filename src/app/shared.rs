@@ -97,6 +97,14 @@ impl Pipeline {
 pub struct LastFailed {
     pub pcm: Arc<Vec<i16>>,
     pub ts: ZonedDateTime,
+    /// Set for a command.
+    pub command: Option<CommandContext>,
+}
+
+/// What a command applies to, remembered to run it again.
+#[derive(Clone)]
+pub struct CommandContext {
+    pub selection: Option<String>,
 }
 
 pub struct Status {

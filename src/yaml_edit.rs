@@ -34,7 +34,11 @@ fn lines(source: &str) -> Vec<Line> {
             .find('\n')
             .map(|i| start + i + 1)
             .unwrap_or(source.len());
-        let mut end = if bytes[next - 1] == b'\n' { next - 1 } else { next };
+        let mut end = if bytes[next - 1] == b'\n' {
+            next - 1
+        } else {
+            next
+        };
         if end > start && bytes[end - 1] == b'\r' {
             end -= 1;
         }
@@ -126,7 +130,10 @@ fn split_value(rest: &str) -> (usize, usize, Option<usize>) {
         i += 1;
     }
     let region_end = comment.unwrap_or(rest.len()).min(rest.len());
-    let end = start + rest[start.min(region_end)..region_end].trim_end_matches([' ', '\t']).len();
+    let end = start
+        + rest[start.min(region_end)..region_end]
+            .trim_end_matches([' ', '\t'])
+            .len();
     (start, end.max(start), comment)
 }
 
@@ -144,7 +151,10 @@ struct Node {
 enum Found {
     Node(Node),
     /// `path[depth..]` doesn't exist; `parent` is the deepest existing key (None: the root).
-    Missing { depth: usize, parent: Option<Node> },
+    Missing {
+        depth: usize,
+        parent: Option<Node>,
+    },
 }
 
 enum Scalar {
@@ -173,7 +183,11 @@ fn inline_scalar(value: &Value, flow: bool) -> Result<String> {
         Value::Bool(b) => b.to_string(),
         Value::Number(_) => yaml_serde::to_string(value)?.trim().to_string(),
         Value::String(s) => {
-            let probe = if flow { format!("[{s}]") } else { format!("k: {s}") };
+            let probe = if flow {
+                format!("[{s}]")
+            } else {
+                format!("k: {s}")
+            };
             if !s.contains(['\n', '\r']) && probe_equals(&probe, value, flow) {
                 s.clone()
             } else {
@@ -212,7 +226,10 @@ fn block_scalar(value: &Value) -> Result<Scalar> {
             ("|-", s.as_str())
         };
         if !body.ends_with('\n') {
-            return Ok(Scalar::Literal(header, body.split('\n').map(String::from).collect()));
+            return Ok(Scalar::Literal(
+                header,
+                body.split('\n').map(String::from).collect(),
+            ));
         }
     }
     Ok(Scalar::Inline(inline_scalar(value, false)?))
@@ -231,7 +248,11 @@ fn parse_doc(text: &str) -> Result<Value> {
         return Ok(Value::Mapping(Mapping::new()));
     }
     let v: Value = yaml_serde::from_str(text)?;
-    Ok(if v.is_null() { Value::Mapping(Mapping::new()) } else { v })
+    Ok(if v.is_null() {
+        Value::Mapping(Mapping::new())
+    } else {
+        v
+    })
 }
 
 /// The slot at `path`, creating the mappings on the way (and a null value at the end).
@@ -291,7 +312,13 @@ impl YamlText {
     }
 
     /// Line index after the last content line of the value of the key on `key_line`.
-    fn block_end(&self, ls: &[Line], key_line: usize, key_indent: usize, inline_empty: bool) -> usize {
+    fn block_end(
+        &self,
+        ls: &[Line],
+        key_line: usize,
+        key_indent: usize,
+        inline_empty: bool,
+    ) -> usize {
         let mut last = key_line;
         let mut same_indent_list = false;
         let mut first = true;
@@ -353,7 +380,10 @@ impl YamlText {
                 }
                 let content = &s[child_indent..];
                 if is_dash_item(content) {
-                    bail!("{}: expected a mapping, found a list", path[..depth].join("."));
+                    bail!(
+                        "{}: expected a mapping, found a list",
+                        path[..depth].join(".")
+                    );
                 }
                 match parse_key(content) {
                     Some((k, after)) => {
@@ -415,7 +445,13 @@ impl YamlText {
     }
 
     /// Lines for `keys` (nested) ending with `value`, the first key indented by `indent`.
-    fn render_entry(&self, indent: usize, keys: &[&str], value: &Value, style: ItemStyle) -> Result<String> {
+    fn render_entry(
+        &self,
+        indent: usize,
+        keys: &[&str],
+        value: &Value,
+        style: ItemStyle,
+    ) -> Result<String> {
         let nl = self.nl;
         let mut out = String::new();
         for (i, k) in keys.iter().enumerate() {
@@ -466,8 +502,16 @@ impl YamlText {
                 let mut out = String::new();
                 for (n, (k, v)) in map.iter().enumerate() {
                     let key = k.as_str().ok_or_else(|| anyhow!("non-string key"))?;
-                    let lead = if n == 0 { format!("{pad}- ") } else { format!("{pad}  ") };
-                    out.push_str(&format!("{lead}{}: {}{nl}", render_key(key), inline_scalar(v, true)?));
+                    let lead = if n == 0 {
+                        format!("{pad}- ")
+                    } else {
+                        format!("{pad}  ")
+                    };
+                    out.push_str(&format!(
+                        "{lead}{}: {}{nl}",
+                        render_key(key),
+                        inline_scalar(v, true)?
+                    ));
                 }
                 Ok(out)
             }
@@ -477,7 +521,13 @@ impl YamlText {
     }
 
     /// Adds `keys` + `value` under `parent` (None: at the end of the document).
-    fn insert_under(&self, parent: Option<Node>, keys: &[&str], value: &Value, style: ItemStyle) -> Result<String> {
+    fn insert_under(
+        &self,
+        parent: Option<Node>,
+        keys: &[&str],
+        value: &Value,
+        style: ItemStyle,
+    ) -> Result<String> {
         let mut text = self.text.clone();
         let Some(p) = parent else {
             let mut out = text;
@@ -615,7 +665,12 @@ impl YamlText {
         let ls = lines(&self.text);
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut item_indent = None;
-        for (i, &l) in ls.iter().enumerate().take(node.end_line).skip(node.line + 1) {
+        for (i, &l) in ls
+            .iter()
+            .enumerate()
+            .take(node.end_line)
+            .skip(node.line + 1)
+        {
             let s = self.line_text(l);
             if is_skip(s) {
                 continue;
@@ -658,7 +713,8 @@ impl YamlText {
             bail!("multi-line flow lists are not supported");
         }
         if was_flow_items || items.is_empty() {
-            let rendered: Result<Vec<String>> = items.iter().map(|v| inline_scalar(v, true)).collect();
+            let rendered: Result<Vec<String>> =
+                items.iter().map(|v| inline_scalar(v, true)).collect();
             let flow = format!("[{}]", rendered?.join(", "));
             if inline.is_empty() {
                 text.insert_str(node.after_colon, &format!(" {flow}"));
@@ -677,7 +733,11 @@ impl YamlText {
         let comment_tail = comment
             .map(|c| format!(" {}", &self.text[c..line.end]))
             .unwrap_or_default();
-        let head = format!("{}{comment_tail}{}", &self.text[line.start..node.after_colon], self.nl);
+        let head = format!(
+            "{}{comment_tail}{}",
+            &self.text[line.start..node.after_colon],
+            self.nl
+        );
         text.replace_range(line.start..line.next, &format!("{head}{body}"));
         if line.next == line.end && text.ends_with(self.nl) {
             // The file didn't end with a line break: keep it that way.
@@ -740,7 +800,11 @@ impl YamlText {
                         None => {
                             let end_line = spans.last().map(|s| s.1).unwrap_or(node.line + 1);
                             let (at, needs_nl) = self.insert_point(end_line);
-                            let chunk = if needs_nl { format!("{}{rendered}", self.nl) } else { rendered };
+                            let chunk = if needs_nl {
+                                format!("{}{rendered}", self.nl)
+                            } else {
+                                rendered
+                            };
                             text.insert_str(at, &chunk);
                         }
                     }
@@ -842,7 +906,12 @@ command:
     fn set_keeps_comments_and_layout() {
         let mut y = YamlText::new(CONFIG);
         y.set(&["transcription", "provider"], &s("openai")).unwrap();
-        assert!(y.as_str().contains("  provider: openai     # elevenlabs | openai\n"), "{}", y.as_str());
+        assert!(
+            y.as_str()
+                .contains("  provider: openai     # elevenlabs | openai\n"),
+            "{}",
+            y.as_str()
+        );
         y.set(&["polish", "model"], &s("gpt-6-sol")).unwrap();
         y.set(&["polish", "timeoutMs"], &Value::from(5000)).unwrap();
         assert_eq!(
@@ -858,30 +927,73 @@ command:
     fn set_replaces_block_scalars_and_writes_literals() {
         let mut y = YamlText::new(CONFIG);
         y.set(&["polish", "instructions"], &s("Be brief.")).unwrap();
-        assert!(y.as_str().contains("  instructions: Be brief.\n  timeoutMs: 10000\n"), "{}", y.as_str());
-        y.set(&["polish", "instructions"], &s("A: b\nsecond line\n")).unwrap();
-        assert!(y.as_str().contains("  instructions: |\n    A: b\n    second line\n  timeoutMs"), "{}", y.as_str());
-        y.set(&["polish", "instructions"], &s("no newline\nat end")).unwrap();
-        assert!(y.as_str().contains("  instructions: |-\n    no newline\n    at end\n"), "{}", y.as_str());
+        assert!(
+            y.as_str()
+                .contains("  instructions: Be brief.\n  timeoutMs: 10000\n"),
+            "{}",
+            y.as_str()
+        );
+        y.set(&["polish", "instructions"], &s("A: b\nsecond line\n"))
+            .unwrap();
+        assert!(
+            y.as_str()
+                .contains("  instructions: |\n    A: b\n    second line\n  timeoutMs"),
+            "{}",
+            y.as_str()
+        );
+        y.set(&["polish", "instructions"], &s("no newline\nat end"))
+            .unwrap();
+        assert!(
+            y.as_str()
+                .contains("  instructions: |-\n    no newline\n    at end\n"),
+            "{}",
+            y.as_str()
+        );
     }
 
     #[test]
     fn set_creates_missing_keys_and_sections() {
         let mut y = YamlText::new(CONFIG);
         y.set(&["command", "model"], &s("gpt-6-sol")).unwrap();
-        assert!(y.as_str().contains("  timeoutMs: 30000\n  model: gpt-6-sol\n"), "{}", y.as_str());
-        y.set(&["transcription", "openai", "baseUrl"], &s("https://x/v1")).unwrap();
-        assert!(y.as_str().contains("    model: scribe_v2\n  openai:\n    baseUrl: https://x/v1\n"), "{}", y.as_str());
-        y.set(&["sync", "server"], &s("https://sync.example.com")).unwrap();
-        assert!(y.as_str().ends_with("sync:\n  server: https://sync.example.com\n"), "{}", y.as_str());
+        assert!(
+            y.as_str()
+                .contains("  timeoutMs: 30000\n  model: gpt-6-sol\n"),
+            "{}",
+            y.as_str()
+        );
+        y.set(&["transcription", "openai", "baseUrl"], &s("https://x/v1"))
+            .unwrap();
+        assert!(
+            y.as_str()
+                .contains("    model: scribe_v2\n  openai:\n    baseUrl: https://x/v1\n"),
+            "{}",
+            y.as_str()
+        );
+        y.set(&["sync", "server"], &s("https://sync.example.com"))
+            .unwrap();
+        assert!(
+            y.as_str()
+                .ends_with("sync:\n  server: https://sync.example.com\n"),
+            "{}",
+            y.as_str()
+        );
         y.set(&["polish", "temperature"], &Value::Null).unwrap();
-        assert!(y.as_str().contains("  timeoutMs: 10000\n  temperature: null\n"), "{}", y.as_str());
+        assert!(
+            y.as_str()
+                .contains("  timeoutMs: 10000\n  temperature: null\n"),
+            "{}",
+            y.as_str()
+        );
         // Values that need quoting.
         y.set(&["transcription", "language"], &s("true")).unwrap();
-        y.set(&["transcription", "openai", "prompt"], &s("")).unwrap();
+        y.set(&["transcription", "openai", "prompt"], &s(""))
+            .unwrap();
         let doc = y.doc().unwrap();
         assert_eq!(get(&doc, &["transcription", "language"]), Some(&s("true")));
-        assert_eq!(get(&doc, &["transcription", "openai", "prompt"]), Some(&s("")));
+        assert_eq!(
+            get(&doc, &["transcription", "openai", "prompt"]),
+            Some(&s(""))
+        );
     }
 
     #[test]
@@ -900,9 +1012,18 @@ command:
     fn remove_keys() {
         let mut y = YamlText::new(CONFIG);
         y.remove(&["polish", "instructions"]).unwrap();
-        assert!(y.as_str().contains("  model: gpt-6-luna\n  timeoutMs: 10000\n"), "{}", y.as_str());
+        assert!(
+            y.as_str()
+                .contains("  model: gpt-6-luna\n  timeoutMs: 10000\n"),
+            "{}",
+            y.as_str()
+        );
         y.remove(&["command", "timeoutMs"]).unwrap();
-        assert!(y.as_str().ends_with("command:\n  # model: x\n"), "{}", y.as_str());
+        assert!(
+            y.as_str().ends_with("command:\n  # model: x\n"),
+            "{}",
+            y.as_str()
+        );
         y.remove(&["nothing", "here"]).unwrap();
     }
 
@@ -912,7 +1033,10 @@ command:
         y.set(&["polish", "enabled"], &Value::Bool(false)).unwrap();
         assert_eq!(y.as_str(), "polish:\r\n  model: a\r\n  enabled: false");
         y.set(&["polish", "minWords"], &Value::from(3)).unwrap();
-        assert_eq!(y.as_str(), "polish:\r\n  model: a\r\n  enabled: false\r\n  minWords: 3\r\n");
+        assert_eq!(
+            y.as_str(),
+            "polish:\r\n  model: a\r\n  enabled: false\r\n  minWords: 3\r\n"
+        );
     }
 
     fn term_is(t: &'static str) -> impl Fn(&Value) -> bool {
@@ -928,37 +1052,81 @@ command:
         }
         let mut m = Mapping::new();
         m.insert(s("term"), s(term));
-        m.insert(s("soundsLike"), Value::Sequence(sounds.iter().map(|x| s(x)).collect()));
+        m.insert(
+            s("soundsLike"),
+            Value::Sequence(sounds.iter().map(|x| s(x)).collect()),
+        );
         Value::Mapping(m)
     }
 
     #[test]
     fn block_list_items() {
         let mut y = YamlText::new(CONFIG);
-        y.list_upsert(&["dictionary"], &term_is("kubernetes"), s("Kubernetes"), ItemStyle::Block)
-            .unwrap();
-        assert!(y.as_str().contains("    soundsLike: [p n p m]\n  - Kubernetes\n\ncommand:"), "{}", y.as_str());
-        y.list_upsert(&["dictionary"], &term_is("GIT"), dict_item("Git", &["get"]), ItemStyle::Block)
-            .unwrap();
-        assert!(y.as_str().contains("dictionary:\n  - term: Git\n    soundsLike: [get]\n  - term: pnpm\n"), "{}", y.as_str());
+        y.list_upsert(
+            &["dictionary"],
+            &term_is("kubernetes"),
+            s("Kubernetes"),
+            ItemStyle::Block,
+        )
+        .unwrap();
+        assert!(
+            y.as_str()
+                .contains("    soundsLike: [p n p m]\n  - Kubernetes\n\ncommand:"),
+            "{}",
+            y.as_str()
+        );
+        y.list_upsert(
+            &["dictionary"],
+            &term_is("GIT"),
+            dict_item("Git", &["get"]),
+            ItemStyle::Block,
+        )
+        .unwrap();
+        assert!(
+            y.as_str()
+                .contains("dictionary:\n  - term: Git\n    soundsLike: [get]\n  - term: pnpm\n"),
+            "{}",
+            y.as_str()
+        );
         y.list_remove(&["dictionary"], &term_is("pnpm")).unwrap();
-        assert!(y.as_str().contains("  - term: Git\n    soundsLike: [get]\n  - Kubernetes\n"), "{}", y.as_str());
+        assert!(
+            y.as_str()
+                .contains("  - term: Git\n    soundsLike: [get]\n  - Kubernetes\n"),
+            "{}",
+            y.as_str()
+        );
         y.list_remove(&["dictionary"], &|_| true).unwrap();
-        assert!(y.as_str().contains("dictionary: []\n\ncommand:"), "{}", y.as_str());
-        y.list_upsert(&["dictionary"], &term_is("a"), s("a"), ItemStyle::Block).unwrap();
-        assert!(y.as_str().contains("dictionary:\n  - a\n\ncommand:"), "{}", y.as_str());
+        assert!(
+            y.as_str().contains("dictionary: []\n\ncommand:"),
+            "{}",
+            y.as_str()
+        );
+        y.list_upsert(&["dictionary"], &term_is("a"), s("a"), ItemStyle::Block)
+            .unwrap();
+        assert!(
+            y.as_str().contains("dictionary:\n  - a\n\ncommand:"),
+            "{}",
+            y.as_str()
+        );
     }
 
     #[test]
     fn flow_same_indent_and_missing_lists() {
         let mut y = YamlText::new("dictionary: [git, Codex]  # inline\n");
-        y.list_upsert(&["dictionary"], &term_is("pnpm"), s("pnpm"), ItemStyle::Block).unwrap();
+        y.list_upsert(
+            &["dictionary"],
+            &term_is("pnpm"),
+            s("pnpm"),
+            ItemStyle::Block,
+        )
+        .unwrap();
         assert_eq!(y.as_str(), "dictionary: [git, Codex, pnpm]  # inline\n");
         y.list_remove(&["dictionary"], &term_is("codex")).unwrap();
         assert_eq!(y.as_str(), "dictionary: [git, pnpm]  # inline\n");
 
         let mut y = YamlText::new("dictionary:\n- a\n- b\nx: 1\n");
-        y.list_upsert(&["dictionary"], &term_is("c"), s("c"), ItemStyle::Block).unwrap();
+        y.list_upsert(&["dictionary"], &term_is("c"), s("c"), ItemStyle::Block)
+            .unwrap();
         assert_eq!(y.as_str(), "dictionary:\n- a\n- b\n- c\nx: 1\n");
         y.list_remove(&["dictionary"], &term_is("a")).unwrap();
         assert_eq!(y.as_str(), "dictionary:\n- b\n- c\nx: 1\n");
@@ -969,17 +1137,32 @@ command:
             m.insert(s("to"), s(to));
             Value::Mapping(m)
         };
-        let mut y = YamlText::new("translation:\n  pairs: []\n  #  - { from: fr, to: en }\n  timeoutMs: 15000\n");
-        y.list_upsert(&["translation", "pairs"], &|_| false, pair("fr", "en"), ItemStyle::Flow)
-            .unwrap();
+        let mut y = YamlText::new(
+            "translation:\n  pairs: []\n  #  - { from: fr, to: en }\n  timeoutMs: 15000\n",
+        );
+        y.list_upsert(
+            &["translation", "pairs"],
+            &|_| false,
+            pair("fr", "en"),
+            ItemStyle::Flow,
+        )
+        .unwrap();
         assert_eq!(
             y.as_str(),
             "translation:\n  pairs:\n    - { from: fr, to: en }\n  #  - { from: fr, to: en }\n  timeoutMs: 15000\n"
         );
         let mut y = YamlText::new("hotkey:\n  keys: [Ctrl]\n");
-        y.list_upsert(&["pricing", "overrides"], &|_| false, pair("a", "b"), ItemStyle::Flow)
-            .unwrap();
-        assert_eq!(y.as_str(), "hotkey:\n  keys: [Ctrl]\npricing:\n  overrides:\n    - { from: a, to: b }\n");
+        y.list_upsert(
+            &["pricing", "overrides"],
+            &|_| false,
+            pair("a", "b"),
+            ItemStyle::Flow,
+        )
+        .unwrap();
+        assert_eq!(
+            y.as_str(),
+            "hotkey:\n  keys: [Ctrl]\npricing:\n  overrides:\n    - { from: a, to: b }\n"
+        );
     }
 
     #[test]
@@ -991,7 +1174,16 @@ command:
         let r = y.list_upsert(&["dictionary"], &|_| false, s("b"), ItemStyle::Block);
         // Either handled correctly or refused, never a broken file.
         if r.is_ok() {
-            assert!(y.doc().unwrap().get("dictionary").unwrap().as_sequence().unwrap().len() == 3);
+            assert!(
+                y.doc()
+                    .unwrap()
+                    .get("dictionary")
+                    .unwrap()
+                    .as_sequence()
+                    .unwrap()
+                    .len()
+                    == 3
+            );
         }
     }
 }

@@ -137,10 +137,7 @@ impl RateLimiter {
     }
 
     pub fn cleanup(&self) {
-        self.windows
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|_, (expires, _)| *expires > Instant::now());
+        self.windows.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, (expires, _)| *expires > Instant::now());
         self.failures
             .lock()
             .unwrap_or_else(|p| p.into_inner())

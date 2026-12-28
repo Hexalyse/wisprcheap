@@ -102,7 +102,11 @@ fn secret_values(c: &Config) -> [(&'static str, String); 5] {
     };
     let secondary = |k: &Option<String>| {
         let k = key_of(k);
-        if k == polish_effective { String::new() } else { k }
+        if k == polish_effective {
+            String::new()
+        } else {
+            k
+        }
     };
     [
         ("elevenlabs", elevenlabs),
@@ -119,7 +123,15 @@ pub fn profile(loaded: &LoadedConfig, dk: &DataKey) -> Profile {
     let mut out = Profile::new();
     let mut put = |kind: &'static str, id: String, value: Value| {
         let order = out.len();
-        out.insert(record_key(kind, &id), LocalRecord { kind, id, value, order });
+        out.insert(
+            record_key(kind, &id),
+            LocalRecord {
+                kind,
+                id,
+                value,
+                order,
+            },
+        );
     };
     for def in SETTINGS {
         if let Some(v) = setting_value(c, def.id) {
@@ -415,10 +427,21 @@ fn effective(targets: &BTreeMap<&'static str, String>) -> BTreeMap<&'static str,
     let mut e = BTreeMap::new();
     e.insert("elevenlabs", t("elevenlabs"));
     e.insert("openai", t("openai"));
-    let polish = if t("polish").is_empty() { t("openai") } else { t("polish") };
+    let polish = if t("polish").is_empty() {
+        t("openai")
+    } else {
+        t("polish")
+    };
     e.insert("polish", polish.clone());
     for n in ["command", "translation"] {
-        e.insert(n, if t(n).is_empty() { polish.clone() } else { t(n) });
+        e.insert(
+            n,
+            if t(n).is_empty() {
+                polish.clone()
+            } else {
+                t(n)
+            },
+        );
     }
     e
 }
@@ -431,7 +454,9 @@ pub fn apply(
     incoming: &[Incoming],
     backup: bool,
 ) -> Result<ApplyReport> {
-    let _edit = crate::config::EDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _edit = crate::config::EDIT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut report = ApplyReport::default();
     let config_file = loaded
         .config_path
@@ -484,9 +509,8 @@ pub fn apply(
     // API keys, in dependency order (cleanup falls back to OpenAI, command/translation to cleanup).
     let mut env_writes: Vec<(String, String)> = Vec::new();
     if !secrets.is_empty() {
-        let mut targets: BTreeMap<&'static str, String> = secret_values(&loaded.config)
-            .into_iter()
-            .collect();
+        let mut targets: BTreeMap<&'static str, String> =
+            secret_values(&loaded.config).into_iter().collect();
         for (inc, v) in &secrets {
             targets.insert(spec(&inc.id).name, v.clone());
         }
@@ -597,7 +621,8 @@ fn apply_dict(y: &mut YamlText, dk: &DataKey, inc: &Incoming) -> Result<bool> {
 
 fn apply_pair(y: &mut YamlText, dk: &DataKey, inc: &Incoming) -> Result<bool> {
     let path = ["translation", "pairs"];
-    let blind = |p: &(Option<String>, String)| dk.blind_id(KIND_PAIR, &pair_key(p.0.as_deref(), &p.1));
+    let blind =
+        |p: &(Option<String>, String)| dk.blind_id(KIND_PAIR, &pair_key(p.0.as_deref(), &p.1));
     match &inc.value {
         Some(v) => {
             let v: PairValue = serde_json::from_value(v.clone())?;
@@ -605,7 +630,9 @@ fn apply_pair(y: &mut YamlText, dk: &DataKey, inc: &Incoming) -> Result<bool> {
                 return Ok(false);
             };
             let from = match &v.from {
-                Some(f) => Some(canonical_language(f).ok_or_else(|| anyhow!("invalid language {f}"))?),
+                Some(f) => {
+                    Some(canonical_language(f).ok_or_else(|| anyhow!("invalid language {f}"))?)
+                }
                 None => None,
             };
             let canon = (from, to);
@@ -623,7 +650,12 @@ fn apply_pair(y: &mut YamlText, dk: &DataKey, inc: &Incoming) -> Result<bool> {
                 from: canon.0.clone(),
                 to: canon.1.clone(),
             });
-            y.list_upsert(&path, &|i| raw_pair(i).as_ref() == Some(&canon), item, ItemStyle::Flow)?;
+            y.list_upsert(
+                &path,
+                &|i| raw_pair(i).as_ref() == Some(&canon),
+                item,
+                ItemStyle::Flow,
+            )?;
         }
         None => {
             y.list_remove(&path, &|i| raw_pair(i).is_some_and(|p| blind(&p) == inc.id))?;
@@ -714,7 +746,9 @@ fn apply_secret(
         None => {
             let var = s.dedicated.to_string();
             if std::env::var(&var).is_ok() {
-                return Err(anyhow!("{var} is set in the environment; can't store the new key"));
+                return Err(anyhow!(
+                    "{var} is set in the environment; can't store the new key"
+                ));
             }
             env_writes.push((var.clone(), value.to_string()));
             y.set(path, &yaml_serde::Value::String(format!("${{{var}}}")))?;
@@ -745,7 +779,10 @@ mod tests {
     #[test]
     fn tri_state_options() {
         let mut c = Config::default();
-        assert_eq!(setting_value(&c, "command.temperature"), Some(profile::inherit()));
+        assert_eq!(
+            setting_value(&c, "command.temperature"),
+            Some(profile::inherit())
+        );
         c.command.temperature = Some(None);
         assert_eq!(setting_value(&c, "command.temperature"), Some(Value::Null));
         c.command.temperature = Some(Some(0.5));
@@ -758,14 +795,23 @@ mod tests {
 
     #[test]
     fn references() {
-        assert_eq!(single_reference("${OPENAI_API_KEY}").as_deref(), Some("OPENAI_API_KEY"));
+        assert_eq!(
+            single_reference("${OPENAI_API_KEY}").as_deref(),
+            Some("OPENAI_API_KEY")
+        );
         assert_eq!(single_reference("Bearer ${X}"), None);
         let doc: yaml_serde::Value = yaml_serde::from_str(
             "transcription:\n  openai:\n    apiKey: ${OPENAI_API_KEY}\npolish:\n  apiKey: literal\n",
         )
         .unwrap();
-        assert_eq!(variable_of(&doc, "openai").as_deref(), Some("OPENAI_API_KEY"));
-        assert_eq!(variable_of(&doc, "elevenlabs").as_deref(), Some("ELEVENLABS_API_KEY"));
+        assert_eq!(
+            variable_of(&doc, "openai").as_deref(),
+            Some("OPENAI_API_KEY")
+        );
+        assert_eq!(
+            variable_of(&doc, "elevenlabs").as_deref(),
+            Some("ELEVENLABS_API_KEY")
+        );
         assert_eq!(variable_of(&doc, "command"), None);
         assert_eq!(source(&doc, spec("polish")), Source::Literal);
     }

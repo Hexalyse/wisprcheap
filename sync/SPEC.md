@@ -129,7 +129,12 @@ mode on/off) is per device and never synced.
 - `mode`: `dictation` \| `command`.
 - `status`: `failed` (the entry has an `error`), `empty` (0 words), otherwise `ok`.
 - `llm*` are `null` when there was no LLM step.
-- The server recomputes the costs with its price table and keeps the client's values too.
+- `llmFailed` (optional): the LLM call failed. When absent, zero tokens mean it did. An entry that isn't
+  `failed` but whose LLM call did is a "fallback": the raw transcript was delivered.
+- `/v1/report` counts the client's cost estimates first (they include the user's price overrides), else the
+  server's prices. `/v1/stats` and the web pages do the opposite.
+- The server recomputes the costs with its price table and keeps the client's values too. A failed
+  transcription (`status` failed, no `llmModel`, no `costStt`) costs nothing.
 - Resolve STT and LLM costs independently: server price, else client estimate. Sum resolved
   components when complete; a client total may supply an estimate when a component is unavailable.
   Otherwise report a partial total and increment `unknownPrice` when an applicable component is
@@ -142,11 +147,14 @@ All bodies are JSON. Errors look like `{"error": "<code>", "message": "<text>"}`
 | Request | Response |
 |---|---|
 | `POST /v1/pair {code, name, platform, appVersion}` (no auth) | `200 {token, device: {id, name, platform}, user: {id, username}}`; `404 invalid_code`; `429 rate_limited` |
-| `GET /v1/me` | `{user, device, serverTime, serverVersion, keyring: {keyVersion, keyId, salt, kdf: {alg, m, t, p}, wrappedKey} \| null, capabilities: {syncReport: true}}`; missing capabilities means false |
+| `GET /v1/me` | `{user, device, serverTime, serverVersion, keyring: {keyVersion, keyId, salt, kdf: {alg, m, t, p}, wrappedKey} \| null, capabilities: {syncReport: true, reports: true}}`; missing capabilities means false |
 | `PUT /v1/keyring {keyId, salt, kdf, wrappedKey}` | Without `If-Match`: create, `409 keyring_exists` if one exists. With `If-Match: <keyVersion>`: replace, `412 version_mismatch` if stale. `200 {keyVersion}` |
 | `GET /v1/changes?since=<seq>&limit=<≤1000, default 500>&exclude=history` | `{changes: [{seq, kind, id, hlc, deleted, payload, device, stats?}], nextSince, hasMore}`, oldest first |
 | `POST /v1/changes {changes: [{kind, id, hlc, deleted, payload, stats?}]}` (≤ 500) | `{results: [{kind, id, status, seq?, current?, error?}]}` in the same order |
 | `GET /v1/stats?from=YYYY-MM&to=YYYY-MM&offset=<minutes east of UTC>` | `{months: [{month, entries, commands, failed, words, audioMinutes, sttUsd, llmUsd, totalUsd, unknownPrice, byDevice: [{device, entries, words, totalUsd}]}], devices: [{id, name, platform}]}`, newest month first |
+| `GET /v1/report?from=YYYY-MM-DD&to=YYYY-MM-DD&zone=<IANA name>&offset=<minutes>&device=<id>` | `{totals: {recordings, dictations, commands, failed, fallbacks, words, audioMinutes, sttUsd, llmUsd, totalUsd, unknownPrice}, latency: [[ms, count]], daily: [{label, count, words, usd}], months, models, devices}`. All parameters are optional; `offset` is used when the server doesn't know `zone`. Only when `capabilities.reports` is true |
+| `GET /v1/history?limit=<≤1000, default 200>&attention=true&before=<ms>&beforeId=<id>` (and the parameters above) | `{entries: [<change>], next: {before, beforeId} \| null}`, newest first. `attention`: only failures and fallbacks. Only when `capabilities.reports` is true |
+| `POST /v1/history/known {ids}` (≤ 5000) | `{known: [id]}`: the ids the server has, or had before they were deleted. Only when `capabilities.reports` is true |
 | `PATCH /v1/device {name}` | `204` |
 | `DELETE /v1/device` | `204` (the token is revoked) |
 | `POST /v1/sync-complete {uploaded, downloaded, pending, appVersion}` | `204`; only send when `capabilities.syncReport` is true. Counts describe the completed cycle; `pending: 0` updates the device's last successful sync |

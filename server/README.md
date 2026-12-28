@@ -107,6 +107,8 @@ decoding the entire history. Existing statistics are indexed once during the fir
 
 ## Backups and upgrades
 
+- With `WCS_BACKUP_DAILY=1`, a backup is made at startup when the latest one is more than a day old, then
+  every day.
 - `wisprcheap-server backup` (or `WCS_BACKUP_DAILY=1`) writes a consistent copy of the database while
   the server runs.
 - To restore: stop the server, replace `data/wisprcheap.db`, start it again.

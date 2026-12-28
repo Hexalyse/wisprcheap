@@ -24,7 +24,13 @@ jobs:
         if: runner.os == 'Linux'
         run: bash .github/scripts/install-linux-deps.sh
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --locked --workspace
       - name: Check dependency policy

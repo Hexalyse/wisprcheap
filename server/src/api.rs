@@ -11,9 +11,9 @@ use serde::Deserialize;
 use wisprcheap_sync::hlc::Hlc;
 use wisprcheap_sync::profile::{KIND_HISTORY, KINDS};
 use wisprcheap_sync::protocol::{
-    Change, ChangesResponse, DeviceInfo, MAX_PULL_BYTES, MeResponse, PairRequest, PairResponse, PushRequest,
-    PushResponse, PushResult, PushStatus, PutKeyringRequest, PutKeyringResponse, RenameDeviceRequest, StatsResponse,
-    SyncReportRequest, UserInfo,
+    Change, ChangesResponse, DeviceInfo, HistoryPage, KnownRequest, KnownResponse, MAX_KNOWN_IDS, MAX_PULL_BYTES,
+    MeResponse, PairRequest, PairResponse, PushRequest, PushResponse, PushResult, PushStatus, PutKeyringRequest,
+    PutKeyringResponse, RenameDeviceRequest, ReportResponse, StatsResponse, SyncReportRequest, UserInfo,
 };
 use wisprcheap_sync::stats::HistoryStats;
 
@@ -35,6 +35,9 @@ pub fn router() -> Router<SharedState> {
         .route("/v1/keyring", put(put_keyring))
         .route("/v1/changes", get(pull).post(push))
         .route("/v1/stats", get(stats_handler))
+        .route("/v1/report", get(report))
+        .route("/v1/history", get(history))
+        .route("/v1/history/known", post(known))
         .route("/v1/sync-complete", post(sync_complete))
         .route("/v1/device", axum::routing::patch(rename_device).delete(unpair))
 }
@@ -95,7 +98,7 @@ async fn me(State(state): State<SharedState>, auth: DeviceAuth) -> ApiResult<Jso
                 server_time: crate::util::iso_now(),
                 server_version: VERSION.into(),
                 keyring: db::keyring(&conn, &auth.user.id)?,
-                capabilities: wisprcheap_sync::protocol::Capabilities { sync_report: true },
+                capabilities: wisprcheap_sync::protocol::Capabilities { sync_report: true, reports: true },
             }))
         })
         .await?
@@ -370,7 +373,9 @@ pub fn user_stats(
     let end = stats::month_start_iso(&end_month, offset).ok_or_else(|| ApiError::bad_request("to: YYYY-MM"))?;
     let filter = crate::reports::Filter {
         query: Default::default(),
-        start: crate::util::parse_rfc3339(&start).ok_or_else(|| ApiError::bad_request("from: YYYY-MM"))?.as_millisecond(),
+        start: crate::util::parse_rfc3339(&start)
+            .ok_or_else(|| ApiError::bad_request("from: YYYY-MM"))?
+            .as_millisecond(),
         end: crate::util::parse_rfc3339(&end).ok_or_else(|| ApiError::bad_request("to: YYYY-MM"))?.as_millisecond(),
     };
     let devices = db::list_devices(conn, user_id)?.iter().map(device_info).collect();
@@ -422,6 +427,105 @@ async fn stats_handler(
             }
             let conn = state.db.lock();
             Ok(Json(user_stats(&conn, &auth.user.id, &from, &to, offset)?))
+        })
+        .await?
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportQuery {
+    /// First and last day (`YYYY-MM-DD`), both optional.
+    from: Option<String>,
+    to: Option<String>,
+    /// IANA time zone of the days and months; `offset` (minutes east of UTC) when absent or unknown here.
+    zone: Option<String>,
+    #[serde(default)]
+    offset: i64,
+    device: Option<String>,
+    /// History only.
+    #[serde(default)]
+    attention: bool,
+    before: Option<i64>,
+    before_id: Option<String>,
+    limit: Option<usize>,
+}
+
+impl ReportQuery {
+    fn filter(self) -> ApiResult<(crate::reports::Filter, crate::reports::Zone)> {
+        use crate::reports::{Filter, Query, Zone};
+        let zone = self
+            .zone
+            .as_deref()
+            .and_then(|name| Zone::named(name).ok())
+            .unwrap_or(Zone::Offset(self.offset.clamp(-14 * 60, 14 * 60)));
+        let query = Query {
+            from: self.from,
+            to: self.to,
+            device: self.device,
+            before: self.before,
+            before_id: self.before_id,
+            ..Default::default()
+        };
+        let filter = Filter::new(query, &zone, false).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        Ok((filter, zone))
+    }
+}
+
+async fn report(
+    State(state): State<SharedState>,
+    auth: DeviceAuth,
+    Query(q): Query<ReportQuery>,
+) -> ApiResult<Json<ReportResponse>> {
+    state
+        .blocking(move |state| -> ApiResult<_> {
+            let (filter, zone) = q.filter()?;
+            let conn = state.db.lock();
+            let mut report = crate::reports::report(&conn, &auth.user.id, &filter, &zone)?;
+            report.devices = db::list_devices(&conn, &auth.user.id)?.iter().map(device_info).collect();
+            Ok(Json(report))
+        })
+        .await?
+}
+
+async fn history(
+    State(state): State<SharedState>,
+    auth: DeviceAuth,
+    Query(q): Query<ReportQuery>,
+) -> ApiResult<Json<HistoryPage>> {
+    state
+        .blocking(move |state| -> ApiResult<_> {
+            let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+            let attention = q.attention;
+            let (filter, _) = q.filter()?;
+            let conn = state.db.lock();
+            Ok(Json(crate::reports::history_page(&conn, &auth.user.id, &filter, attention, limit)?))
+        })
+        .await?
+}
+
+async fn known(
+    State(state): State<SharedState>,
+    auth: DeviceAuth,
+    Json(req): Json<KnownRequest>,
+) -> ApiResult<Json<KnownResponse>> {
+    state
+        .blocking(move |state| -> ApiResult<_> {
+            if req.ids.len() > MAX_KNOWN_IDS {
+                return Err(ApiError::bad_request(format!("at most {MAX_KNOWN_IDS} ids per request")));
+            }
+            let conn = state.db.lock();
+            // Deleted entries count too: their tombstone stays in `records`. Statistics can outlive a record.
+            let mut stmt = conn.prepare(
+                "SELECT EXISTS(SELECT 1 FROM records WHERE user_id=?1 AND kind='history' AND id=?2) \
+                 OR EXISTS(SELECT 1 FROM history_stats WHERE user_id=?1 AND entry_id=?2)",
+            )?;
+            let mut known = Vec::new();
+            for id in req.ids {
+                if stmt.query_row(params![auth.user.id, id], |r| r.get::<_, bool>(0))? {
+                    known.push(id);
+                }
+            }
+            Ok(Json(KnownResponse { known }))
         })
         .await?
 }

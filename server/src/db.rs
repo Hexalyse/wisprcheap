@@ -125,6 +125,26 @@ ALTER TABLE history_stats ADD COLUMN unknown_price INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX history_report ON history_stats(user_id, deleted, timestamp_ms DESC, entry_id DESC);
 INSERT INTO meta(key, value) SELECT 'sequence', CAST(COALESCE(MAX(seq), 0) AS TEXT) FROM records;
 "#,
+    // Device estimates (else the server's price) and cleanup failures, for `GET /v1/report`.
+    r#"
+ALTER TABLE history_stats ADD COLUMN est_stt REAL;
+ALTER TABLE history_stats ADD COLUMN est_llm REAL;
+ALTER TABLE history_stats ADD COLUMN est_total REAL NOT NULL DEFAULT 0;
+ALTER TABLE history_stats ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0;
+-- Failed transcriptions were counted at the full price.
+UPDATE history_stats SET
+    cost_stt = NULL, cost_total = NULL, resolved_stt = 0, resolved_total = COALESCE(json_extract(stats, '$.costTotal'), 0)
+    WHERE json_valid(stats) AND status = 'failed' AND llm_model IS NULL AND json_extract(stats, '$.costStt') IS NULL;
+UPDATE history_stats SET
+    est_stt = COALESCE(json_extract(stats, '$.costStt'), cost_stt),
+    est_llm = COALESCE(json_extract(stats, '$.costLlm'), cost_llm),
+    fallback = status != 'failed' AND llm_model IS NOT NULL
+        AND COALESCE(json_extract(stats, '$.inputTokens'), 0) + COALESCE(json_extract(stats, '$.outputTokens'), 0) = 0
+    WHERE json_valid(stats);
+UPDATE history_stats SET
+    est_total = MAX(COALESCE(json_extract(stats, '$.costTotal'), 0), COALESCE(est_stt, 0) + COALESCE(est_llm, 0))
+    WHERE json_valid(stats);
+"#,
 ];
 
 pub const SESSION_MAX_AGE_S: i64 = 30 * 86_400;
@@ -142,8 +162,8 @@ fn private_connection(path: &Path) -> Result<Connection> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .mode(0o600).open(path)?;
+        let file =
+            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path)?;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         // Existing SQLite sidecars can predate the permission fix. New ones inherit the DB mode.
         for suffix in ["-wal", "-shm"] {
@@ -661,6 +681,72 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let _database = Db::open(&path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// The SQL of the last migration must give the same result as indexing the entries again.
+    #[test]
+    fn migrates_indexed_history_like_new_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.execute_batch("PRAGMA user_version=2").unwrap();
+            meta_set(&conn, "stats_index_v1", "1").unwrap(); // already indexed: only the migration runs
+            let user = create_user(&conn, "legacy", "hash", false).unwrap();
+            // (status, LLM model, tokens, the device's costs: STT, LLM, total)
+            let luna = Some("gpt-6-luna");
+            for (i, (status, llm, tokens, stt, polish, total)) in [
+                ("ok", luna, 100, Some(0.001), Some(0.002), Some(0.003)),
+                ("ok", luna, 100, None, None, None),
+                ("ok", luna, 0, Some(0.001), None, Some(0.001)), // failed cleanup
+                ("ok", Some("custom"), 100, Some(0.001), None, None),
+                ("ok", None, 0, Some(0.001), None, Some(0.001)),
+                ("empty", None, 0, Some(0.001), None, None),
+                ("failed", None, 0, None, None, None), // failed transcription
+                ("failed", luna, 0, Some(0.001), None, None), // failed command
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let stats = serde_json::json!({"ts":"2026-09-01T10:00:00.000Z","mode":"dictation","durationSec":60.0,
+                    "sttProvider":"elevenlabs","sttModel":"scribe_v2","sttMs":800,"keyterms":0,"llmModel":llm,
+                    "inputTokens":tokens,"outputTokens":tokens,"words":4,"status":status,
+                    "costStt":stt,"costLlm":polish,"costTotal":total});
+                // As version 2 stored it: always with the server's transcription price.
+                let price = wisprcheap_sync::pricing::transcription_cost("scribe_v2", 60.0, 0);
+                conn.execute(
+                    "INSERT INTO history_stats(user_id,entry_id,ts,stats,status,llm_model,cost_stt,cost_llm,cost_total,resolved_stt,resolved_total) \
+                     VALUES (?1,?2,'2026-09-01T10:00:00.000Z',?3,?4,?5,?6,?7,?6,?6,?6)",
+                    params![user, i.to_string(), stats.to_string(), status, llm, price,
+                        llm.filter(|_| tokens > 0).and_then(|m| wisprcheap_sync::pricing::llm_cost(m, tokens, tokens))],
+                )
+                .unwrap();
+            }
+        }
+        let database = Db::open(&path).unwrap();
+        let conn = database.lock();
+        let read = || -> Vec<String> {
+            conn.prepare("SELECT * FROM (SELECT entry_id,est_stt,est_llm,est_total,fallback,cost_stt FROM history_stats) ORDER BY entry_id")
+                .unwrap()
+                .query_map([], |r| {
+                    let n = |i| r.get::<_, Option<f64>>(i).map(|v| v.map(|v| (v * 1e9).round()));
+                    Ok(format!("{} {:?} {:?} {:?} {:?} {:?}", r.get::<_, String>(0)?, n(1)?, n(2)?, n(3)?, r.get::<_, i64>(4)?, n(5)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let migrated = read();
+        assert_eq!(migrated.len(), 8);
+        assert_eq!(migrated[6], "6 None None Some(0.0) 0 None");
+        let resolved: f64 = conn
+            .query_row("SELECT resolved_stt+resolved_total FROM history_stats WHERE entry_id='6'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(resolved, 0.0);
+        crate::stats::backfill(&conn).unwrap();
+        assert_eq!(migrated, read());
     }
 
     #[test]
